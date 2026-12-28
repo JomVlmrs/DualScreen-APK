@@ -1,0 +1,6 @@
+{
+  "name": "DualScreen",
+  "description": "OBS-inspired dual-pane mobile screen recorder and broadcast studio with scenes, layered sources, audio mixer, transitions, and local MediaProjection recording.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
