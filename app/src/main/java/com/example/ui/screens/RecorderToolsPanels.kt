@@ -2,9 +2,13 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,23 +16,46 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesomeMotion
+import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PictureInPictureAlt
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.ScreenShare
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Title
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VerticalSplit
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -36,13 +63,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +81,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -60,7 +93,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.capture.CaptureRuntimeState
 import com.example.capture.CaptureStatus
-import com.example.capture.DetectedMicDevice
+import com.example.capture.DualScreenCaptureService
+import com.example.capture.SignalStatus
 import com.example.data.AudioChannelEntity
 import com.example.data.SceneEntity
 import com.example.data.SourceEntity
@@ -69,18 +103,21 @@ import com.example.data.StudioSettings
 import com.example.data.TransitionType
 import com.example.ui.DockTab
 import com.example.ui.components.AudioChannelStrip
-import com.example.ui.components.DetectedMicPanel
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.MonoMetricStyle
+import com.example.ui.theme.MonoTimecodeStyle
 import com.example.ui.theme.PreviewCyan
 import com.example.ui.theme.ProgramGreen
 import com.example.ui.theme.StudioBorderSubtle
+import com.example.ui.theme.StudioSurface
 import com.example.ui.theme.StudioSurfaceElevated
 import com.example.ui.theme.StudioVoid
 import com.example.ui.theme.TallyAmber
 import com.example.ui.theme.TallyCyan
+import com.example.ui.theme.TallyEmerald
 import com.example.ui.theme.TallyRed
 import com.example.ui.theme.TextOnAccent
+import com.example.ui.theme.TextOnRed
 
 @Composable
 internal fun DockTabBar(
@@ -90,32 +127,39 @@ internal fun DockTabBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(StudioVoid)
+            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(14.dp))
+            .horizontalScroll(rememberScrollState())
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         val entries: List<Pair<DockTab, ImageVector>> = listOf(
-            DockTab.MIXER to Icons.Rounded.GraphicEq,
             DockTab.SCENES to Icons.Rounded.Layers,
             DockTab.SOURCES to Icons.Rounded.Title,
-            DockTab.TRANSITIONS to Icons.Rounded.AutoAwesomeMotion
+            DockTab.MIXER to Icons.Rounded.GraphicEq,
+            DockTab.TRANSITIONS to Icons.Rounded.AutoAwesomeMotion,
+            DockTab.PLUGINS to Icons.Rounded.Extension,
+            DockTab.CONTROLS to Icons.Rounded.Tune
         )
         entries.forEach { (tab, icon) ->
             val selected = tab == activeTab
             Surface(
                 onClick = { onSelectTab(tab) },
-                shape = RoundedCornerShape(9.dp),
+                shape = RoundedCornerShape(10.dp),
                 color = if (selected) StudioSurfaceElevated else Color.Transparent,
                 modifier = Modifier
-                    .weight(1f)
                     .height(48.dp)
+                    .then(
+                        if (selected) Modifier.border(1.dp, TallyCyan.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        else Modifier
+                    )
                     .testTag("dock_tab_${tab.name.lowercase()}")
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 4.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp)
                 ) {
                     Icon(
                         imageVector = icon,
@@ -123,7 +167,7 @@ internal fun DockTabBar(
                         tint = if (selected) TallyCyan else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(16.dp)
                     )
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(
                         text = tab.label,
                         style = MaterialTheme.typography.labelMedium.copy(
@@ -145,13 +189,18 @@ internal fun ScenesDockContent(
     programSceneId: Long,
     studioModeEnabled: Boolean,
     onSelectScene: (Long) -> Unit,
+    onMoveScene: (SceneEntity, Boolean) -> Unit,
+    onRenameScene: (SceneEntity) -> Unit,
     onDuplicateScene: (SceneEntity) -> Unit,
     onDeleteScene: (SceneEntity) -> Unit,
-    onAddSceneClick: () -> Unit
+    onAddSceneClick: () -> Unit,
+    onQuickTemplateScene: (String) -> Unit
 ) {
+    val activeScene = scenes.firstOrNull { it.id == previewSceneId }
+
     Column(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -159,9 +208,13 @@ internal fun ScenesDockContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Your Scenes", style = MaterialTheme.typography.titleSmall)
+                Text("Scenes Dock", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = if (studioModeEnabled) "Tap a scene to load it in Next" else "Tap a scene to use it right away",
+                    text = if (studioModeEnabled) {
+                        "Tap to queue in PREVIEW without changing LIVE"
+                    } else {
+                        "Tap any scene to transition it LIVE immediately"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -178,7 +231,7 @@ internal fun ScenesDockContent(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, tint = TallyCyan, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("New", style = MaterialTheme.typography.labelLarge, color = TallyCyan)
+                    Text("New Scene", style = MaterialTheme.typography.labelLarge, color = TallyCyan)
                 }
             }
         }
@@ -187,31 +240,53 @@ internal fun ScenesDockContent(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 20.dp, horizontal = 12.dp),
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(StudioVoid.copy(alpha = 0.65f))
+                    .border(1.dp, StudioBorderSubtle, RoundedCornerShape(12.dp))
+                    .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Layers,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                    modifier = Modifier.size(32.dp)
+                    tint = TallyCyan.copy(alpha = 0.75f),
+                    modifier = Modifier.size(30.dp)
                 )
-                Text("No scenes yet", style = MaterialTheme.typography.titleSmall)
+                Text("Start Fresh or Pick a Quick Scene", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = "Recording works straight away with no setup. Add a scene anytime to organize custom layouts.",
+                    text = "Recording captures your screen even with zero scenes, or create a 1-tap studio layout:",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onQuickTemplateScene("DISPLAY") },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text("Screen Only", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = { onQuickTemplateScene("GAMING_PIP") },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) {
+                        Text("Screen + Cam", maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
                 Button(
                     onClick = onAddSceneClick,
                     colors = ButtonDefaults.buttonColors(containerColor = TallyCyan, contentColor = TextOnAccent),
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.height(48.dp).testTag("empty_add_scene_button")
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("empty_add_scene_button")
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Add Scene", fontWeight = FontWeight.SemiBold)
+                    Text("Create Empty Scene", fontWeight = FontWeight.SemiBold)
                 }
             }
         } else {
@@ -227,6 +302,18 @@ internal fun ScenesDockContent(
                     color = if (isProgram || isPreview) StudioSurfaceElevated else StudioVoid.copy(alpha = 0.55f),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .pointerInput(scene.id) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                        menuExpanded = true
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        }
                         .border(
                             width = if (isProgram || isPreview) 1.5.dp else 1.dp,
                             color = when {
@@ -241,7 +328,7 @@ internal fun ScenesDockContent(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
@@ -261,10 +348,11 @@ internal fun ScenesDockContent(
                                 )
                                 if (isProgram) {
                                     Spacer(Modifier.width(6.dp))
-                                    BadgeChip("LIVE", ProgramGreen)
-                                } else if (isPreview && studioModeEnabled) {
+                                    BadgeChip("PROGRAM", ProgramGreen)
+                                }
+                                if (isPreview && studioModeEnabled) {
                                     Spacer(Modifier.width(6.dp))
-                                    BadgeChip("NEXT", PreviewCyan)
+                                    BadgeChip("PREVIEW", PreviewCyan)
                                 }
                             }
                             Text(
@@ -280,6 +368,14 @@ internal fun ScenesDockContent(
                             }
                             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                                 DropdownMenuItem(
+                                    text = { Text("Rename") },
+                                    leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onRenameScene(scene)
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Duplicate") },
                                     leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },
                                     onClick = {
@@ -287,6 +383,23 @@ internal fun ScenesDockContent(
                                         onDuplicateScene(scene)
                                     }
                                 )
+                                DropdownMenuItem(
+                                    text = { Text("Move Up") },
+                                    leadingIcon = { Icon(Icons.Rounded.ArrowUpward, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onMoveScene(scene, true)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Move Down") },
+                                    leadingIcon = { Icon(Icons.Rounded.ArrowDownward, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onMoveScene(scene, false)
+                                    }
+                                )
+                                HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("Delete", color = TallyRed) },
                                     leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = TallyRed) },
@@ -300,10 +413,44 @@ internal fun ScenesDockContent(
                     }
                 }
             }
+
+            // OBS Classic Bottom Dock Action Bar
+            if (activeScene != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(StudioVoid)
+                        .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onAddSceneClick) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Add Scene", tint = TallyCyan)
+                    }
+                    IconButton(onClick = { onDeleteScene(activeScene) }) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remove Scene", tint = TallyRed)
+                    }
+                    IconButton(onClick = { onRenameScene(activeScene) }) {
+                        Icon(Icons.Rounded.Edit, contentDescription = "Rename Scene", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = { onMoveScene(activeScene, true) }) {
+                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "Move Scene Up", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = { onMoveScene(activeScene, false) }) {
+                        Icon(Icons.Rounded.ArrowDownward, contentDescription = "Move Scene Down", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = { onDuplicateScene(activeScene) }) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate Scene", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourcesDockContent(
     hasActiveScene: Boolean,
@@ -312,10 +459,20 @@ internal fun SourcesDockContent(
     onSelectSource: (Long) -> Unit,
     onEditSource: (SourceEntity) -> Unit,
     onToggleVisibility: (SourceEntity) -> Unit,
+    onToggleLock: (SourceEntity) -> Unit,
+    onMoveSourceOrder: (SourceEntity, Boolean) -> Unit,
+    onDuplicateSource: (SourceEntity) -> Unit,
+    onFitSource: (SourceEntity) -> Unit,
+    onCenterSource: (SourceEntity) -> Unit,
+    onResetSourceTransform: (SourceEntity) -> Unit,
+    onDeleteSource: (SourceEntity) -> Unit,
     onAddSourceClick: () -> Unit,
     onCreateSceneClick: () -> Unit
 ) {
     val displayList = remember(sources) { sources.sortedByDescending { it.zOrder } }
+    val selectedSource = remember(displayList, selectedSourceId) {
+        displayList.firstOrNull { it.id == selectedSourceId }
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -327,9 +484,9 @@ internal fun SourcesDockContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Screen Layers", style = MaterialTheme.typography.titleSmall)
+                Text("Sources Dock", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = "Add Facecam, Text, Image, Clock, or Audio bars",
+                    text = "Stack Display, Facecam, Image, Text, Clock & Audio layers",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -346,7 +503,7 @@ internal fun SourcesDockContent(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, tint = TallyCyan, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Add", style = MaterialTheme.typography.labelLarge, color = TallyCyan)
+                    Text("Add Source", style = MaterialTheme.typography.labelLarge, color = TallyCyan)
                 }
             }
         }
@@ -357,9 +514,9 @@ internal fun SourcesDockContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Create a scene first", style = MaterialTheme.typography.titleSmall)
+                Text("No active scene selected", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = "Add a scene before placing layers on your preview.",
+                    text = "Create a scene first to manage and compose layers.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -369,7 +526,7 @@ internal fun SourcesDockContent(
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.height(48.dp)
                 ) {
-                    Text("Add Scene", fontWeight = FontWeight.SemiBold)
+                    Text("Create Scene", fontWeight = FontWeight.SemiBold)
                 }
             }
         } else if (displayList.isEmpty()) {
@@ -378,9 +535,9 @@ internal fun SourcesDockContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("This scene is empty", style = MaterialTheme.typography.titleSmall)
+                Text("This scene has 0 sources", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    text = "Add Display Capture, Facecam, Image, or Text layers.",
+                    text = "Add Display Capture, Facecam, Image, Clock, or Text overlays.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -392,7 +549,7 @@ internal fun SourcesDockContent(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Add Layer", fontWeight = FontWeight.SemiBold)
+                    Text("Add First Source", fontWeight = FontWeight.SemiBold)
                 }
             }
         } else {
@@ -415,42 +572,49 @@ internal fun SourcesDockContent(
                     color = if (selected) StudioSurfaceElevated else StudioVoid.copy(alpha = 0.55f),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pointerHoverIcon(PointerIcon.Hand)
+                        .pointerInput(source.id) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                        onSelectSource(source.id)
+                                        onEditSource(source)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        }
                         .border(
                             width = if (selected) 1.5.dp else 1.dp,
-                            color = if (selected) TallyCyan else StudioBorderSubtle,
+                            color = if (selected) TallyRed else StudioBorderSubtle,
                             shape = RoundedCornerShape(12.dp)
                         )
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(34.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(MaterialTheme.colorScheme.primaryContainer),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(icon, contentDescription = null, tint = TallyCyan, modifier = Modifier.size(18.dp))
                         }
-                        Spacer(Modifier.width(12.dp))
+                        Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = source.name,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = if (source.isVisible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (source.isLocked) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Icon(Icons.Rounded.Lock, contentDescription = "Locked", tint = TallyAmber, modifier = Modifier.size(14.dp))
-                                }
-                            }
+                            Text(
+                                text = source.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (source.isVisible) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             Text(
                                 text = if (source.isVisible) type.displayName else "${type.displayName} • Hidden",
                                 style = MaterialTheme.typography.bodySmall,
@@ -464,9 +628,72 @@ internal fun SourcesDockContent(
                                 tint = if (source.isVisible) TallyCyan else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        TextButton(onClick = { onEditSource(source) }) {
-                            Text("Edit", color = TallyCyan, fontWeight = FontWeight.SemiBold)
+                        IconButton(onClick = { onToggleLock(source) }) {
+                            Icon(
+                                imageVector = if (source.isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                                contentDescription = if (source.isLocked) "Unlock ${source.name}" else "Lock ${source.name}",
+                                tint = if (source.isLocked) TallyAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
+                        IconButton(onClick = { onEditSource(source) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "Properties for ${source.name}",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            // OBS Source Toolbar & Quick Transform Pills when a layer is selected
+            if (selectedSource != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(StudioVoid)
+                        .border(1.dp, TallyRed.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Transform: ${selectedSource.name}",
+                            style = MonoMetricStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                            color = TallyCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row {
+                            IconButton(onClick = { onMoveSourceOrder(selectedSource, true) }) {
+                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "Bring forward", tint = TallyCyan)
+                            }
+                            IconButton(onClick = { onMoveSourceOrder(selectedSource, false) }) {
+                                Icon(Icons.Rounded.ArrowDownward, contentDescription = "Send backward", tint = TallyCyan)
+                            }
+                            IconButton(onClick = { onDuplicateSource(selectedSource) }) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate source", tint = MaterialTheme.colorScheme.onSurface)
+                            }
+                            IconButton(onClick = { onDeleteSource(selectedSource) }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete source", tint = TallyRed)
+                            }
+                        }
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        TransformQuickChip("Fit Screen", Icons.Rounded.Fullscreen) { onFitSource(selectedSource) }
+                        TransformQuickChip("Center", Icons.Rounded.CenterFocusStrong) { onCenterSource(selectedSource) }
+                        TransformQuickChip("Reset", Icons.Rounded.RestartAlt) { onResetSourceTransform(selectedSource) }
+                        TransformQuickChip("Properties", Icons.Rounded.CropFree) { onEditSource(selectedSource) }
                     }
                 }
             }
@@ -475,46 +702,178 @@ internal fun SourcesDockContent(
 }
 
 @Composable
+private fun TransformQuickChip(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = StudioSurfaceElevated,
+        modifier = Modifier
+            .height(48.dp)
+            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(8.dp))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(icon, contentDescription = null, tint = TallyCyan, modifier = Modifier.size(16.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
+@Composable
 internal fun MixerDockContent(
     channels: List<AudioChannelEntity>,
-    detectedMics: List<DetectedMicDevice>,
-    selectedMicId: Int?,
     captureState: CaptureRuntimeState,
     micPermissionGranted: Boolean,
     isAudioMonitorEnabled: Boolean,
     onRequestMicPermission: () -> Unit,
-    onSelectMic: (Int?) -> Unit,
     onRefreshMics: () -> Unit,
     onToggleMonitor: () -> Unit,
     onUpdateChannel: (AudioChannelEntity) -> Unit,
     onOpenFilters: (AudioChannelEntity) -> Unit
 ) {
+    val isMonitoring = isAudioMonitorEnabled || captureState.status != CaptureStatus.IDLE
+
     Column(
         modifier = Modifier.fillMaxWidth().padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        DetectedMicPanel(
-            detectedMics = detectedMics,
-            selectedMicId = selectedMicId,
-            activeMicName = captureState.activeMicName,
-            signalStatus = captureState.signalStatus,
-            micDbValue = captureState.micDbValue,
-            micPermissionGranted = micPermissionGranted,
-            isMonitoring = isAudioMonitorEnabled || captureState.status != CaptureStatus.IDLE,
-            onSelectMic = onSelectMic,
-            onRefreshMics = onRefreshMics,
-            onToggleMonitor = onToggleMonitor,
-            onRequestPermission = onRequestMicPermission
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(StudioVoid)
+                .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
+                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("OBS Audio Mixer", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = when {
+                        !micPermissionGranted -> "Tap Allow Mic to enable hardware metering"
+                        captureState.isMicMutedQuick -> "Mic muted • Sys audio ${if (captureState.isSysAudioActive) "LIVE" else "standby"}"
+                        isMonitoring -> "Mic ${String.format(java.util.Locale.US, "%.0f", captureState.micDbValue)} dBFS • Master ${String.format(java.util.Locale.US, "%.0f", captureState.masterDbValue)} dBFS"
+                        else -> "Live meter paused"
+                    },
+                    style = MonoMetricStyle.copy(fontSize = 11.sp),
+                    color = when {
+                        !micPermissionGranted -> TallyAmber
+                        captureState.isMicMutedQuick -> TallyRed
+                        captureState.signalStatus == SignalStatus.ACTIVE -> TallyEmerald
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!micPermissionGranted) {
+                    Surface(
+                        onClick = onRequestMicPermission,
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                            Text("Allow Mic", style = MaterialTheme.typography.labelMedium, color = TallyCyan)
+                        }
+                    }
+                } else {
+                    Surface(
+                        onClick = onToggleMonitor,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isMonitoring) MaterialTheme.colorScheme.primaryContainer else StudioSurfaceElevated,
+                        modifier = Modifier.height(48.dp).testTag("toggle_live_meter_chip")
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                            Text(
+                                text = if (isMonitoring) "Meter ON" else "Meter OFF",
+                                style = MonoMetricStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                                color = if (isMonitoring) TallyCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                IconButton(
+                    onClick = onRefreshMics,
+                    modifier = Modifier.testTag("refresh_mics_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Scan for microphones",
+                        tint = TallyCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
 
-        channels.forEach { channel ->
-            val isLiveBus = channel.channelType == "MIC" || channel.channelType == "MASTER"
+        // Show only the 3 real audio buses driven by live PCM DSP streams: MIC, SYSTEM, MASTER
+        val realBuses = remember(channels) {
+            channels.filter { it.channelType in listOf("MIC", "SYSTEM", "MASTER") }
+                .distinctBy { it.channelType }
+        }
+        val micChannel = realBuses.firstOrNull { it.channelType == "MIC" }
+        val sysChannel = realBuses.firstOrNull { it.channelType == "SYSTEM" }
+        val masterChannel = realBuses.firstOrNull { it.channelType == "MASTER" }
+
+        realBuses.forEach { channel ->
+            val (liveL, liveR, peakL, peakR, displayName) = when (channel.channelType) {
+                "MIC" -> {
+                    val active = !captureState.isMicMutedQuick && !channel.isMuted
+                    val mult = if (active) 1f else 0f
+                    BusMeterQuad(
+                        captureState.micLeftNormalized * mult,
+                        captureState.micRightNormalized * mult,
+                        captureState.micPeakLeftNormalized * mult,
+                        captureState.micPeakRightNormalized * mult,
+                        "Mic/Aux (${captureState.activeMicName})"
+                    )
+                }
+                "SYSTEM" -> {
+                    val active = captureState.isSysAudioActive && !channel.isMuted
+                    val mult = if (active) 1f else 0f
+                    BusMeterQuad(
+                        captureState.sysLeftNormalized * mult,
+                        captureState.sysRightNormalized * mult,
+                        captureState.sysPeakLeftNormalized * mult,
+                        captureState.sysPeakRightNormalized * mult,
+                        if (captureState.isSysAudioActive) "Desktop / Device Audio (LIVE)" else "Desktop / Device Audio"
+                    )
+                }
+                else -> {
+                    val isIdle = captureState.status == CaptureStatus.IDLE
+                    val active = (masterChannel?.isMuted != true)
+                    val l = if (!active) 0f else if (isIdle) {
+                        if (!captureState.isMicMutedQuick && (micChannel?.isMuted != true)) {
+                            captureState.micLeftNormalized * (micChannel?.volume ?: 1f)
+                        } else 0f
+                    } else captureState.masterLeftNormalized
+                    val r = if (!active) 0f else if (isIdle) {
+                        if (!captureState.isMicMutedQuick && (micChannel?.isMuted != true)) {
+                            captureState.micRightNormalized * (micChannel?.volume ?: 1f)
+                        } else 0f
+                    } else captureState.masterRightNormalized
+                    val pL = if (!active) 0f else if (isIdle) l else captureState.masterPeakLeftNormalized
+                    val pR = if (!active) 0f else if (isIdle) r else captureState.masterPeakRightNormalized
+                    BusMeterQuad(l, r, pL, pR, "Master Mix Bus")
+                }
+            }
+
             AudioChannelStrip(
-                channel = channel,
-                liveLeftLevel = if (isLiveBus) captureState.micLeftNormalized else 0f,
-                liveRightLevel = if (isLiveBus) captureState.micRightNormalized else 0f,
-                livePeakLeft = if (isLiveBus) captureState.micPeakLeftNormalized else 0f,
-                livePeakRight = if (isLiveBus) captureState.micPeakRightNormalized else 0f,
+                channel = channel.copy(name = displayName),
+                liveLeftLevel = liveL,
+                liveRightLevel = liveR,
+                livePeakLeft = peakL,
+                livePeakRight = peakR,
                 onVolumeChange = { onUpdateChannel(channel.copy(volume = it)) },
                 onToggleMute = { onUpdateChannel(channel.copy(isMuted = !channel.isMuted)) },
                 onOpenFilters = { onOpenFilters(channel) }
@@ -523,20 +882,28 @@ internal fun MixerDockContent(
     }
 }
 
+private data class BusMeterQuad(
+    val left: Float,
+    val right: Float,
+    val peakLeft: Float,
+    val peakRight: Float,
+    val label: String
+)
+
 @Composable
 internal fun TransitionsDockContent(
     settings: StudioSettings,
     onUpdateTransition: (TransitionType, Int) -> Unit,
-    onPreviewTransition: () -> Unit
+    onTriggerTransition: (TransitionType?) -> Unit
 ) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column {
-            Text("Scene Switch Effect", style = MaterialTheme.typography.titleSmall)
+            Text("Scene Transitions Dock", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Choose how scenes blend when you switch between them.",
+                "Used live in both the recorded video and Studio Mode when switching scenes.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -573,7 +940,7 @@ internal fun TransitionsDockContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Speed", style = MaterialTheme.typography.bodyMedium)
+                Text("Duration", style = MaterialTheme.typography.bodyMedium)
                 Text("${settings.transitionDurationMs} ms", style = MonoMetricStyle, color = TallyCyan)
             }
             Slider(
@@ -583,15 +950,282 @@ internal fun TransitionsDockContent(
             )
         }
 
-        Button(
-            onClick = onPreviewTransition,
-            colors = ButtonDefaults.buttonColors(containerColor = TallyCyan, contentColor = TextOnAccent),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth().height(48.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Rounded.SwapHoriz, contentDescription = null)
+            OutlinedButton(
+                onClick = { onTriggerTransition(TransitionType.CUT) },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Text("Quick Cut", fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+                onClick = { onTriggerTransition(null) },
+                colors = ButtonDefaults.buttonColors(containerColor = TallyCyan, contentColor = TextOnAccent),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1.4f).height(48.dp)
+            ) {
+                Icon(Icons.Rounded.SwapHoriz, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Run ${settings.transitionType.displayName}", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ControlsDockContent(
+    settings: StudioSettings,
+    captureState: CaptureRuntimeState,
+    onStartRecording: () -> Unit,
+    onStopRecording: () -> Unit,
+    onPauseResume: () -> Unit,
+    onStartReplayBuffer: () -> Unit,
+    onSaveReplay: () -> Unit,
+    onToggleStudioMode: () -> Unit,
+    onToggleFloatingWidget: () -> Unit,
+    onOpenWidgetOptions: () -> Unit,
+    onOpenQuality: () -> Unit,
+    onOpenHotkeys: () -> Unit,
+    onOpenPlugins: () -> Unit = {},
+    onOpenSettings: () -> Unit,
+    onExitStudio: () -> Unit = {}
+) {
+    val isActive = captureState.status == CaptureStatus.RECORDING || captureState.status == CaptureStatus.PAUSED
+    val isPaused = captureState.status == CaptureStatus.PAUSED
+    val isReplay = captureState.status == CaptureStatus.REPLAY_BUFFER
+
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("Controls Dock", style = MaterialTheme.typography.titleSmall)
+
+        // Start / Stop Recording
+        Button(
+            onClick = { if (isActive || isReplay) onStopRecording() else onStartRecording() },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isActive || isReplay) TallyRed else StudioSurfaceElevated,
+                contentColor = if (isActive || isReplay) TextOnRed else MaterialTheme.colorScheme.onSurface
+            ),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .border(1.dp, if (isActive) TallyRed else StudioBorderSubtle, RoundedCornerShape(10.dp))
+        ) {
+            Icon(
+                imageVector = if (isActive || isReplay) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                contentDescription = null,
+                tint = if (isActive || isReplay) TextOnRed else TallyRed,
+                modifier = Modifier.size(18.dp)
+            )
             Spacer(Modifier.width(8.dp))
-            Text("Preview Effect Now", fontWeight = FontWeight.SemiBold)
+            Text(
+                text = if (isActive || isReplay) "Stop Recording" else "Start Recording",
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (isActive) {
+                OutlinedButton(
+                    onClick = onPauseResume,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = null,
+                        tint = TallyAmber,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isPaused) "Resume" else "Pause", maxLines = 1)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = if (isReplay) onSaveReplay else onStartReplayBuffer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isReplay) Icons.Rounded.Save else Icons.Rounded.Replay,
+                        contentDescription = null,
+                        tint = TallyCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isReplay) "Save Replay" else "Replay Buffer", maxLines = 1)
+                }
+            }
+
+            OutlinedButton(
+                onClick = onToggleStudioMode,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.VerticalSplit,
+                    contentDescription = null,
+                    tint = if (settings.studioModeEnabled) TallyCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(if (settings.studioModeEnabled) "Studio: ON" else "Studio Mode", maxLines = 1)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onToggleFloatingWidget,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PictureInPictureAlt,
+                    contentDescription = null,
+                    tint = if (captureState.isFloatingWidgetVisible) TallyCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(if (captureState.isFloatingWidgetVisible) "Float: ON" else "Float Widget", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onOpenWidgetOptions,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Text("Float Stealth Mode", maxLines = 1)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onOpenQuality,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("${settings.resolutionPreset.shortEdge}p${settings.fps}", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onOpenHotkeys,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Keyboard, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Hotkeys", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onOpenSettings,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Settings", maxLines = 1)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onOpenPlugins,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).height(48.dp).testTag("controls_plugins_button")
+            ) {
+                Icon(Icons.Rounded.Extension, contentDescription = null, tint = TallyCyan, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("OBS Plugins", fontWeight = FontWeight.Medium, color = TallyCyan, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = onExitStudio,
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = TallyRed),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("controls_exit_studio_button")
+            ) {
+                Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, tint = TallyRed, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Exit Studio", fontWeight = FontWeight.SemiBold, color = TallyRed, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ObsStatusBar(
+    settings: StudioSettings,
+    captureState: CaptureRuntimeState,
+    modifier: Modifier = Modifier
+) {
+    val isRec = captureState.status == CaptureStatus.RECORDING
+    val isPaused = captureState.status == CaptureStatus.PAUSED
+    val isReplay = captureState.status == CaptureStatus.REPLAY_BUFFER
+    val dotColor = when {
+        isRec -> TallyRed
+        isPaused -> TallyAmber
+        isReplay -> TallyCyan
+        else -> TallyEmerald
+    }
+    val modeLabel = when {
+        isRec -> "REC"
+        isPaused -> "PAUSED"
+        isReplay -> "REPLAY"
+        else -> "IDLE"
+    }
+    val fpsNow = if (isRec || isReplay) {
+        captureState.renderedFps.takeIf { it > 0 } ?: settings.fps
+    } else {
+        settings.fps
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = StudioSurface,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, StudioBorderSubtle, RoundedCornerShape(10.dp))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                Text(
+                    text = "$modeLabel ${DualScreenCaptureService.formatTimecode(captureState.elapsedMs)}",
+                    style = MonoTimecodeStyle.copy(fontSize = 11.sp),
+                    color = dotColor
+                )
+            }
+            Text(
+                text = "${settings.resolutionPreset.shortEdge}p • $fpsNow fps • ${settings.videoBitrateMbps}M • ${captureState.encoderLabel.substringBefore(" ")}",
+                style = MonoMetricStyle.copy(fontSize = 10.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
         }
     }
 }

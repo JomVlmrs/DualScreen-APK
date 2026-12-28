@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,23 +23,42 @@ import com.example.data.SourceEntity
 import com.example.data.SourceType
 import com.example.data.StudioSettings
 import com.example.data.TransitionType
+import com.example.input.ConnectedPeripheral
+import com.example.input.HotkeyAction
+import com.example.input.HotkeyBinding
+import com.example.input.HotkeyCodec
+import com.example.plugins.InstalledLutProfile
+import com.example.plugins.InstalledObsPlugin
+import com.example.plugins.ObsPluginBridge
+import com.example.plugins.ObsPluginConfig
+import com.example.plugins.ObsSceneCollectionCodec
+import com.example.plugins.ObsWsRuntimeState
+import com.example.plugins.ObsWsStatus
+import com.example.plugins.ObsZipPluginManager
+import com.example.plugins.VideoLutPreset
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class DockTab(val label: String) {
     SCENES("Scenes"),
-    SOURCES("Layers"),
-    MIXER("Mixer"),
-    TRANSITIONS("Effects")
+    SOURCES("Sources"),
+    MIXER("Audio Mixer"),
+    TRANSITIONS("Transitions"),
+    PLUGINS("Plugins"),
+    CONTROLS("Controls")
 }
 
 data class StudioUiState(
@@ -63,6 +83,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val repository = container.studioRepository
     private val prefsRepo = container.preferencesRepository
     private val audioMeter = container.audioMeterManager
+    private val inputPeripherals = container.inputPeripheralManager
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -87,16 +108,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope, SharingStarted.WhileSubscribed(5000), StudioSettings()
     )
 
+    val hotkeyBindings: StateFlow<Map<HotkeyAction, HotkeyBinding?>> = prefsRepo.settingsFlow
+        .map { HotkeyCodec.deserialize(it.hotkeyBindingsRaw) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HotkeyCodec.defaultBindings())
+
+    val connectedPeripherals: StateFlow<List<ConnectedPeripheral>> = inputPeripherals.peripherals
+
     val captureState: StateFlow<CaptureRuntimeState> = CaptureStateHolder.state
 
     val detectedMics: StateFlow<List<DetectedMicDevice>> = audioMeter.detectedMics
     val preferredMicDeviceId: StateFlow<Int?> = audioMeter.preferredDeviceId
+    val installedPlugins: StateFlow<List<InstalledObsPlugin>> = ObsZipPluginManager.plugins
+    val obsWsState: StateFlow<ObsWsRuntimeState> = ObsPluginBridge.wsState
 
     private var countdownJob: Job? = null
+    private var syncedInitialMicFromDb = false
 
     init {
         viewModelScope.launch {
             repository.ensureSeeded()
+            val initialSettings = prefsRepo.settingsFlow.first()
+            val seededNow = repository.ensureDefaultMobileSceneIfNeeded(initialSettings.defaultSceneSeeded)
+            if (seededNow) {
+                prefsRepo.update { it.copy(defaultSceneSeeded = true) }
+            }
+            ObsZipPluginManager.ensureLoaded(getApplication())
             repository.syncMediaStoreRecordings()
         }
         viewModelScope.launch {
@@ -108,13 +144,103 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            inputPeripherals.deviceNotice.collect { notice ->
+                if (notice != null) {
+                    postBanner(notice)
+                    inputPeripherals.consumeNotice()
+                }
+            }
+        }
+        viewModelScope.launch {
             prefsRepo.settingsFlow
-                .map { it.widgetVisibilityMode }
+                .map { Triple(it.widgetVisibilityMode, it.transitionType to it.transitionDurationMs, it.pluginConfig) }
                 .distinctUntilChanged()
-                .collect { modeStr ->
+                .collect { (modeStr, transPair, pluginCfg) ->
                     val mode = runCatching { WidgetRecordingVisibility.valueOf(modeStr) }
                         .getOrDefault(WidgetRecordingVisibility.AUTO_HIDE)
-                    CaptureStateHolder.update { it.copy(widgetVisibilityMode = mode) }
+                    CaptureStateHolder.update {
+                        it.copy(
+                            widgetVisibilityMode = mode,
+                            programTransitionType = transPair.first,
+                            programTransitionDurationMs = transPair.second,
+                            voiceHighPassEnabled = pluginCfg.voiceHighPassEnabled,
+                            voiceClarityEqEnabled = pluginCfg.voiceClarityEqEnabled,
+                            storytellingAutoDuckEnabled = pluginCfg.storytellingAutoDuckEnabled,
+                            videoLutPreset = pluginCfg.videoLutPreset,
+                            vignetteStrength = pluginCfg.vignetteStrength
+                        )
+                    }
+                }
+        }
+        viewModelScope.launch {
+            combine(
+                _uiState.map { it.programSceneId }.distinctUntilChanged(),
+                repository.allSources,
+                repository.scenes
+            ) { programId, sources, sceneList ->
+                val scene = sceneList.firstOrNull { it.id == programId }
+                val layers = if (programId != 0L) {
+                    sources.filter { it.sceneId == programId }.sortedBy { it.zOrder }
+                } else {
+                    emptyList()
+                }
+                scene?.name to layers
+            }.collect { (sceneName, layers) ->
+                CaptureStateHolder.update {
+                    it.copy(
+                        activeSceneName = sceneName ?: "Mobile Screen",
+                        programSources = layers
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.audioChannels.collect { channels ->
+                val micChannel = channels.firstOrNull { it.channelType == "MIC" }
+                val sysChannel = channels.firstOrNull { it.channelType == "SYSTEM" }
+                val masterChannel = channels.firstOrNull { it.channelType == "MASTER" }
+                CaptureStateHolder.update { state ->
+                    val nextMuted = if (!syncedInitialMicFromDb && micChannel != null) {
+                        syncedInitialMicFromDb = true
+                        micChannel.isMuted
+                    } else {
+                        state.isMicMutedQuick
+                    }
+                    state.copy(
+                        micGain = micChannel?.volume ?: state.micGain,
+                        micNoiseGate = micChannel?.noiseGateEnabled ?: state.micNoiseGate,
+                        micCompressor = micChannel?.compressorEnabled ?: state.micCompressor,
+                        micLimiter = micChannel?.limiterEnabled ?: state.micLimiter,
+                        micMonoDownmix = micChannel?.monoDownmix ?: state.micMonoDownmix,
+                        micSyncOffsetMs = micChannel?.syncOffsetMs ?: state.micSyncOffsetMs,
+                        isMicMutedQuick = nextMuted,
+                        sysGain = sysChannel?.volume ?: state.sysGain,
+                        isSysMuted = sysChannel?.isMuted ?: state.isSysMuted,
+                        sysNoiseGate = sysChannel?.noiseGateEnabled ?: state.sysNoiseGate,
+                        sysCompressor = sysChannel?.compressorEnabled ?: state.sysCompressor,
+                        sysLimiter = sysChannel?.limiterEnabled ?: state.sysLimiter,
+                        sysMonoDownmix = sysChannel?.monoDownmix ?: state.sysMonoDownmix,
+                        sysSyncOffsetMs = sysChannel?.syncOffsetMs ?: state.sysSyncOffsetMs,
+                        isMasterMuted = masterChannel?.isMuted ?: state.isMasterMuted,
+                        masterGain = masterChannel?.volume ?: state.masterGain,
+                        masterCompressor = masterChannel?.compressorEnabled ?: state.masterCompressor,
+                        masterLimiter = masterChannel?.limiterEnabled ?: state.masterLimiter,
+                        masterMonoDownmix = masterChannel?.monoDownmix ?: state.masterMonoDownmix
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            CaptureStateHolder.state
+                .map { it.status }
+                .distinctUntilChanged()
+                .collect { status ->
+                    if (status == CaptureStatus.IDLE &&
+                        _uiState.value.isAudioMonitorEnabled &&
+                        _uiState.value.micPermissionGranted
+                    ) {
+                        audioMeter.startMonitoring()
+                    }
                 }
         }
         viewModelScope.launch {
@@ -183,7 +309,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshMicrophones() {
         val list = audioMeter.refreshDetectedMicrophones()
-        postBanner("Detected ${list.size} microphone input(s)")
+        val label = if (list.size == 1) list.first().name else "${list.size} microphone inputs"
+        postBanner("Active input: $label")
     }
 
     fun selectDockTab(tab: DockTab) {
@@ -198,33 +325,108 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPreviewScene(sceneId: Long) {
+        val singleView = !settings.value.studioModeEnabled
+        val prevProgram = _uiState.value.programSceneId
+        if (singleView && prevProgram != sceneId) {
+            val token = System.currentTimeMillis()
+            val sceneName = scenes.value.firstOrNull { it.id == sceneId }?.name ?: "Scene"
+            val layers = allSources.value.filter { it.sceneId == sceneId }.sortedBy { it.zOrder }
+            CaptureStateHolder.update {
+                it.copy(
+                    activeSceneName = sceneName,
+                    programSources = layers,
+                    programTransitionType = settings.value.transitionType,
+                    programTransitionDurationMs = settings.value.transitionDurationMs,
+                    programTransitionToken = token
+                )
+            }
+        }
         _uiState.update {
             it.copy(
                 previewSceneId = sceneId,
                 selectedSourceId = null,
-                // In single-canvas mode (Studio Mode off), selecting a scene immediately updates Program
-                programSceneId = if (!settings.value.studioModeEnabled) sceneId else it.programSceneId
+                programSceneId = if (singleView) sceneId else it.programSceneId
             )
+        }
+    }
+
+    fun cycleScene(delta: Int) {
+        val list = scenes.value
+        if (list.isEmpty()) return
+        val currentIdx = list.indexOfFirst { it.id == _uiState.value.previewSceneId }.coerceAtLeast(0)
+        val nextIdx = (currentIdx + delta).mod(list.size)
+        val target = list[nextIdx]
+        selectPreviewScene(target.id)
+        postBanner("Scene: ${target.name}")
+    }
+
+    fun switchSceneByIndex(index: Int) {
+        val target = scenes.value.getOrNull(index) ?: return
+        selectPreviewScene(target.id)
+        postBanner("Scene: ${target.name}")
+    }
+
+    fun setHotkeyBinding(action: HotkeyAction, binding: HotkeyBinding?) {
+        viewModelScope.launch {
+            val updated = hotkeyBindings.value.toMutableMap()
+            var replacedAction: HotkeyAction? = null
+            if (binding != null) {
+                updated.forEach { (existingAction, existingBinding) ->
+                    if (existingAction != action && existingBinding == binding) {
+                        updated[existingAction] = null
+                        replacedAction = existingAction
+                    }
+                }
+            }
+            updated[action] = binding
+            val serialized = HotkeyCodec.serialize(updated)
+            prefsRepo.update { it.copy(hotkeyBindingsRaw = serialized) }
+            val msg = when {
+                binding == null -> "Cleared hotkey for ${action.title}"
+                replacedAction != null -> "Bound ${binding.formatLabel()} to ${action.title} (cleared from ${replacedAction!!.title})"
+                else -> "Bound ${binding.formatLabel()} to ${action.title}"
+            }
+            postBanner(msg)
+        }
+    }
+
+    fun resetHotkeysToDefaults() {
+        viewModelScope.launch {
+            prefsRepo.update { it.copy(hotkeyBindingsRaw = "") }
+            postBanner("Reset hotkeys to OBS defaults")
         }
     }
 
     fun triggerTransition(overrideType: TransitionType? = null) {
         val previewId = _uiState.value.previewSceneId
         if (previewId == 0L) return
-        val duration = settings.value.transitionDurationMs.toLong().coerceIn(80L, 1200L)
+        val activeType = overrideType ?: settings.value.transitionType
+        val duration = settings.value.transitionDurationMs.toLong().coerceIn(80L, 1500L)
         viewModelScope.launch {
             if (overrideType != null) {
                 prefsRepo.update { it.copy(transitionType = overrideType) }
             }
+            val token = System.currentTimeMillis()
+            val sceneName = scenes.value.firstOrNull { it.id == previewId }?.name ?: "Scene"
+            val nextLayers = allSources.value.filter { it.sceneId == previewId }.sortedBy { it.zOrder }
+
+            CaptureStateHolder.update {
+                it.copy(
+                    activeSceneName = sceneName,
+                    programSources = nextLayers,
+                    programTransitionType = activeType,
+                    programTransitionDurationMs = duration.toInt(),
+                    programTransitionToken = token
+                )
+            }
+
             _uiState.update {
                 it.copy(
                     isTransitioning = true,
                     programSceneId = previewId,
-                    lastTransitionToken = System.currentTimeMillis()
+                    lastTransitionToken = token
                 )
             }
-            val sceneName = scenes.value.firstOrNull { it.id == previewId }?.name ?: "Scene"
-            CaptureStateHolder.update { it.copy(activeSceneName = sceneName) }
             delay(duration)
             _uiState.update { it.copy(isTransitioning = false) }
         }
@@ -235,7 +437,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val nextEnabled = !settings.value.studioModeEnabled
             prefsRepo.update { it.copy(studioModeEnabled = nextEnabled) }
             if (!nextEnabled) {
-                _uiState.update { it.copy(programSceneId = it.previewSceneId) }
+                val previewId = _uiState.value.previewSceneId
+                val sceneName = scenes.value.firstOrNull { it.id == previewId }?.name ?: "Scene"
+                val layers = allSources.value.filter { it.sceneId == previewId }.sortedBy { it.zOrder }
+                CaptureStateHolder.update {
+                    it.copy(
+                        activeSceneName = sceneName,
+                        programSources = layers,
+                        programTransitionToken = System.currentTimeMillis()
+                    )
+                }
+                _uiState.update { it.copy(programSceneId = previewId) }
             }
         }
     }
@@ -252,6 +464,53 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     programSceneId = if (!settings.value.studioModeEnabled || scenes.value.isEmpty()) newId else it.programSceneId,
                     selectedSourceId = null,
                     statusBanner = "Created empty scene \"$finalName\""
+                )
+            }
+        }
+    }
+
+    fun createTemplateScene(templateKey: String) {
+        viewModelScope.launch {
+            val isPip = templateKey == "GAMING_PIP"
+            val name = if (isPip) "Screen + Cam" else "Display Main"
+            val sub = if (isPip) "Display + Facecam PIP" else "Full Screen Capture"
+            val accent = if (isPip) "#10B981" else "#22D3EE"
+            val newId = repository.createScene(name, sub, accent, scenes.value.size)
+            repository.addSource(
+                SourceEntity(
+                    sceneId = newId,
+                    name = "Display Capture",
+                    type = SourceType.DISPLAY.name,
+                    zOrder = 0,
+                    xFraction = 0f,
+                    yFraction = 0f,
+                    widthFraction = 1f,
+                    heightFraction = 1f
+                )
+            )
+            if (isPip) {
+                repository.addSource(
+                    SourceEntity(
+                        sceneId = newId,
+                        name = "Facecam PIP",
+                        type = SourceType.CAMERA.name,
+                        zOrder = 1,
+                        xFraction = 0.68f,
+                        yFraction = 0.08f,
+                        widthFraction = 0.27f,
+                        heightFraction = 0.36f,
+                        cornerRadiusDp = 10f,
+                        borderHex = "#22D3EE",
+                        borderWidthDp = 1.5f
+                    )
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    previewSceneId = newId,
+                    programSceneId = if (!settings.value.studioModeEnabled || scenes.value.isEmpty()) newId else it.programSceneId,
+                    selectedSourceId = null,
+                    statusBanner = "Created \"$name\" scene"
                 )
             }
         }
@@ -359,6 +618,91 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun moveSceneOrder(scene: SceneEntity, moveUp: Boolean) {
+        viewModelScope.launch {
+            val ordered = scenes.value.sortedBy { it.sortOrder }.toMutableList()
+            val idx = ordered.indexOfFirst { it.id == scene.id }
+            if (idx == -1) return@launch
+            val swapIdx = if (moveUp) idx - 1 else idx + 1
+            if (swapIdx !in ordered.indices) return@launch
+            val tmp = ordered[idx]
+            ordered[idx] = ordered[swapIdx]
+            ordered[swapIdx] = tmp
+            ordered.forEachIndexed { index, item ->
+                repository.updateScene(item.copy(sortOrder = index))
+            }
+        }
+    }
+
+    fun duplicateSource(source: SourceEntity) {
+        viewModelScope.launch {
+            val currentSources = allSources.value.filter { it.sceneId == source.sceneId }
+            val nextZ = (currentSources.maxOfOrNull { it.zOrder } ?: -1) + 1
+            val newId = repository.addSource(
+                source.copy(
+                    id = 0,
+                    name = "${source.name} Copy",
+                    zOrder = nextZ,
+                    xFraction = (source.xFraction + 0.04f).coerceIn(0f, 0.85f),
+                    yFraction = (source.yFraction + 0.04f).coerceIn(0f, 0.85f)
+                )
+            )
+            _uiState.update { it.copy(selectedSourceId = newId) }
+            postBanner("Duplicated ${source.name}")
+        }
+    }
+
+    fun fitSourceToScreen(source: SourceEntity) {
+        if (source.isLocked) return
+        updateSource(source.copy(xFraction = 0f, yFraction = 0f, widthFraction = 1f, heightFraction = 1f, scale = 1f))
+        postBanner("Fit ${source.name} to screen")
+    }
+
+    fun centerSource(source: SourceEntity) {
+        if (source.isLocked) return
+        val effW = (source.widthFraction * source.scale).coerceIn(0.08f, 1f)
+        val effH = (source.heightFraction * source.scale).coerceIn(0.05f, 1f)
+        updateSource(
+            source.copy(
+                xFraction = ((1f - effW) * 0.5f).coerceIn(0f, 1f - effW),
+                yFraction = ((1f - effH) * 0.5f).coerceIn(0f, 1f - effH)
+            )
+        )
+    }
+
+    fun resetSourceTransform(source: SourceEntity) {
+        if (source.isLocked) return
+        val type = runCatching { SourceType.valueOf(source.type) }.getOrDefault(SourceType.COLOR)
+        val reset = when (type) {
+            SourceType.DISPLAY, SourceType.COLOR -> source.copy(
+                xFraction = 0f, yFraction = 0f, widthFraction = 1f, heightFraction = 1f,
+                scale = 1f, opacity = 1f, brightness = 0f, contrast = 1f
+            )
+            SourceType.CAMERA -> source.copy(
+                xFraction = 0.68f, yFraction = 0.08f, widthFraction = 0.27f, heightFraction = 0.36f,
+                scale = 1f, opacity = 1f, brightness = 0f, contrast = 1f
+            )
+            SourceType.IMAGE -> source.copy(
+                xFraction = 0.06f, yFraction = 0.08f, widthFraction = 0.28f, heightFraction = 0.28f,
+                scale = 1f, opacity = 1f, brightness = 0f, contrast = 1f
+            )
+            SourceType.TEXT -> source.copy(
+                xFraction = 0.08f, yFraction = 0.74f, widthFraction = 0.60f, heightFraction = 0.16f,
+                scale = 1f, opacity = 1f, brightness = 0f, contrast = 1f
+            )
+            SourceType.CLOCK -> source.copy(
+                xFraction = 0.70f, yFraction = 0.06f, widthFraction = 0.25f, heightFraction = 0.12f,
+                scale = 1f, opacity = 1f, brightness = 0f, contrast = 1f
+            )
+            SourceType.AUDIO_BAR -> source.copy(
+                xFraction = 0.62f, yFraction = 0.85f, widthFraction = 0.34f, heightFraction = 0.08f,
+                scale = 1f, opacity = 1f, brightness = 0f, contrast = 1f
+            )
+        }
+        updateSource(reset)
+        postBanner("Reset transform for ${source.name}")
+    }
+
     fun deleteSource(source: SourceEntity) {
         viewModelScope.launch {
             repository.deleteSource(source)
@@ -370,21 +714,55 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // Audio mixer
     fun updateAudioChannel(channel: AudioChannelEntity) {
-        viewModelScope.launch {
-            repository.updateAudioChannel(channel)
-            if (channel.channelType == "MIC") {
+        when (channel.channelType) {
+            "MIC" -> {
                 val prevMuted = CaptureStateHolder.state.value.isMicMutedQuick
-                if (prevMuted != channel.isMuted) {
-                    CaptureStateHolder.update { it.copy(isMicMutedQuick = channel.isMuted) }
-                    if (captureState.value.status != CaptureStatus.IDLE) {
-                        val app = getApplication<Application>()
-                        app.startService(Intent(app, DualScreenCaptureService::class.java).apply {
-                            action = DualScreenCaptureService.ACTION_TOGGLE_MIC_MUTE
-                            putExtra(DualScreenCaptureService.EXTRA_SET_MUTED, channel.isMuted)
-                        })
-                    }
+                CaptureStateHolder.update {
+                    it.copy(
+                        micGain = channel.volume,
+                        micNoiseGate = channel.noiseGateEnabled,
+                        micCompressor = channel.compressorEnabled,
+                        micLimiter = channel.limiterEnabled,
+                        micMonoDownmix = channel.monoDownmix,
+                        micSyncOffsetMs = channel.syncOffsetMs,
+                        isMicMutedQuick = channel.isMuted
+                    )
+                }
+                if (prevMuted != channel.isMuted && captureState.value.status != CaptureStatus.IDLE) {
+                    val app = getApplication<Application>()
+                    app.startService(Intent(app, DualScreenCaptureService::class.java).apply {
+                        action = DualScreenCaptureService.ACTION_TOGGLE_MIC_MUTE
+                        putExtra(DualScreenCaptureService.EXTRA_SET_MUTED, channel.isMuted)
+                    })
                 }
             }
+            "SYSTEM" -> {
+                CaptureStateHolder.update {
+                    it.copy(
+                        sysGain = channel.volume,
+                        isSysMuted = channel.isMuted,
+                        sysNoiseGate = channel.noiseGateEnabled,
+                        sysCompressor = channel.compressorEnabled,
+                        sysLimiter = channel.limiterEnabled,
+                        sysMonoDownmix = channel.monoDownmix,
+                        sysSyncOffsetMs = channel.syncOffsetMs
+                    )
+                }
+            }
+            "MASTER" -> {
+                CaptureStateHolder.update {
+                    it.copy(
+                        isMasterMuted = channel.isMuted,
+                        masterGain = channel.volume,
+                        masterCompressor = channel.compressorEnabled,
+                        masterLimiter = channel.limiterEnabled,
+                        masterMonoDownmix = channel.monoDownmix
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.updateAudioChannel(channel)
         }
     }
 
@@ -464,21 +842,46 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             ?: scenes.value.firstOrNull()
 
         val micMutedQuick = captureState.value.isMicMutedQuick
-        val micChannelMuted = audioChannels.value
-            .firstOrNull { it.channelType == "MIC" }?.isMuted ?: false
+        val micChannel = audioChannels.value.firstOrNull { it.channelType == "MIC" }
+        val sysChannel = audioChannels.value.firstOrNull { it.channelType == "SYSTEM" }
+        val effectiveMuted = micMutedQuick || (micChannel?.isMuted == true)
+        val programLayers = if (activeScene != null) {
+            allSources.value.filter { it.sceneId == activeScene.id }.sortedBy { it.zOrder }
+        } else {
+            emptyList()
+        }
+        CaptureStateHolder.update {
+            it.copy(
+                activeSceneName = activeScene?.name ?: "Mobile Screen",
+                programSources = programLayers,
+                programTransitionType = cfg.transitionType,
+                programTransitionDurationMs = cfg.transitionDurationMs,
+                isMicMutedQuick = effectiveMuted,
+                micGain = micChannel?.volume ?: it.micGain,
+                micNoiseGate = micChannel?.noiseGateEnabled ?: it.micNoiseGate,
+                micCompressor = micChannel?.compressorEnabled ?: it.micCompressor,
+                micLimiter = micChannel?.limiterEnabled ?: it.micLimiter,
+                micMonoDownmix = micChannel?.monoDownmix ?: it.micMonoDownmix,
+                micSyncOffsetMs = micChannel?.syncOffsetMs ?: it.micSyncOffsetMs,
+                sysGain = sysChannel?.volume ?: it.sysGain,
+                isSysMuted = sysChannel?.isMuted ?: it.isSysMuted
+            )
+        }
 
         val intent = Intent(app, DualScreenCaptureService::class.java).apply {
             action = DualScreenCaptureService.ACTION_START
             putExtra(DualScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
             putExtra(DualScreenCaptureService.EXTRA_RESULT_DATA, resultData)
-            putExtra(DualScreenCaptureService.EXTRA_SCENE_NAME, activeScene?.name ?: "Gameplay + Cam")
+            putExtra(DualScreenCaptureService.EXTRA_SCENE_NAME, activeScene?.name ?: "Program")
             putExtra(DualScreenCaptureService.EXTRA_SHORT_EDGE, cfg.resolutionPreset.shortEdge)
             putExtra(DualScreenCaptureService.EXTRA_FPS, cfg.fps)
             putExtra(DualScreenCaptureService.EXTRA_BITRATE_MBPS, cfg.videoBitrateMbps)
             putExtra(DualScreenCaptureService.EXTRA_AUDIO_BITRATE_KBPS, cfg.audioBitrateKbps)
             putExtra(DualScreenCaptureService.EXTRA_SAMPLE_RATE, cfg.sampleRateHz)
             putExtra(DualScreenCaptureService.EXTRA_ENCODER, cfg.encoder)
-            putExtra(DualScreenCaptureService.EXTRA_CAPTURE_MIC, cfg.captureMic && !micChannelMuted && !micMutedQuick)
+            putExtra(DualScreenCaptureService.EXTRA_CAPTURE_MIC, cfg.captureMic)
+            putExtra(DualScreenCaptureService.EXTRA_CAPTURE_INTERNAL, cfg.captureInternalAudio)
+            putExtra(DualScreenCaptureService.EXTRA_AUDIO_CHANNELS, cfg.audioChannels)
             putExtra(DualScreenCaptureService.EXTRA_PREFERRED_MIC_ID, preferredMicDeviceId.value ?: -1)
             putExtra(DualScreenCaptureService.EXTRA_IS_REPLAY_MODE, isReplayMode)
             putExtra(DualScreenCaptureService.EXTRA_REPLAY_SEC, cfg.replayBufferSec)
@@ -487,6 +890,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             app.startForegroundService(intent)
         } else {
             app.startService(intent)
+        }
+        if (settings.value.pluginConfig.syncRecordWithObs &&
+            obsWsState.value.status == ObsWsStatus.CONNECTED
+        ) {
+            ObsPluginBridge.sendStartRecord()
         }
     }
 
@@ -510,6 +918,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             action = DualScreenCaptureService.ACTION_STOP
         }
         app.startService(intent)
+        if (settings.value.pluginConfig.syncRecordWithObs &&
+            obsWsState.value.status == ObsWsStatus.CONNECTED
+        ) {
+            ObsPluginBridge.sendStopRecord()
+        }
     }
 
     fun togglePauseResume() {
@@ -542,6 +955,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (!nextMuted && !settings.value.captureMic) {
                 viewModelScope.launch { prefsRepo.update { it.copy(captureMic = true) } }
             }
+        }
+        if (settings.value.pluginConfig.syncMuteWithObs &&
+            obsWsState.value.status == ObsWsStatus.CONNECTED
+        ) {
+            ObsPluginBridge.sendSetMicMuted(nextMuted)
         }
         postBanner(if (nextMuted) "Microphone muted" else "Microphone unmuted")
     }
@@ -599,8 +1017,160 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         CaptureStateHolder.clearMessages()
     }
 
+    // OBS Studio Plugins, Zip Installer & WebSocket Remote Bridge
+    fun updatePluginConfig(transform: (ObsPluginConfig) -> ObsPluginConfig) {
+        viewModelScope.launch {
+            prefsRepo.update { s -> s.copy(pluginConfig = transform(s.pluginConfig)) }
+        }
+    }
+
+    fun installPluginZip(uri: Uri) {
+        viewModelScope.launch {
+            val result = ObsZipPluginManager.installFromZipUri(
+                context = getApplication(),
+                uri = uri,
+                repository = repository,
+                currentConfig = settings.value.pluginConfig,
+                onApplyConfig = { nextCfg ->
+                    prefsRepo.update { s -> s.copy(pluginConfig = nextCfg) }
+                }
+            )
+            result.onSuccess { plugin ->
+                postBanner("Installed \"${plugin.name}\" (${plugin.summaryText})")
+            }.onFailure { err ->
+                postBanner(err.message ?: "Could not install plugin zip")
+            }
+        }
+    }
+
+    fun toggleInstalledPlugin(pluginId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            ObsZipPluginManager.toggleEnabled(getApplication(), pluginId, enabled)
+            val plugin = installedPlugins.value.firstOrNull { it.id == pluginId } ?: return@launch
+            val firstLut = plugin.lutProfiles.firstOrNull()
+            if (firstLut != null) {
+                val preset = VideoLutPreset.fromId(firstLut.presetId)
+                if (enabled) {
+                    updatePluginConfig { it.copy(videoLutPreset = preset) }
+                    postBanner("Enabled ${plugin.name} (${preset.displayName})")
+                } else if (settings.value.pluginConfig.videoLutPreset == preset) {
+                    updatePluginConfig { it.copy(videoLutPreset = VideoLutPreset.NATURAL) }
+                    postBanner("Disabled ${plugin.name}")
+                }
+            } else {
+                postBanner("${plugin.name} ${if (enabled) "enabled" else "disabled"}")
+            }
+        }
+    }
+
+    fun uninstallPlugin(pluginId: String) {
+        viewModelScope.launch {
+            ObsZipPluginManager.uninstall(getApplication(), pluginId)
+            postBanner("Plugin removed")
+        }
+    }
+
+    fun addOverlayFromPlugin(imageUri: String, label: String) {
+        val targetSceneId = _uiState.value.previewSceneId.takeIf { it != 0L }
+            ?: scenes.value.firstOrNull()?.id
+        if (targetSceneId != null) {
+            addSource(
+                sceneId = targetSceneId,
+                name = label.take(24).ifBlank { "Plugin Overlay" },
+                type = SourceType.IMAGE,
+                imageUri = imageUri
+            )
+            postBanner("Added overlay \"$label\" to scene")
+        } else {
+            createTemplateScene("DISPLAY")
+            postBanner("Created Mobile Screen scene — tap overlay again to place")
+        }
+    }
+
+    fun applyLutProfile(lut: InstalledLutProfile) {
+        val preset = VideoLutPreset.fromId(lut.presetId)
+        updatePluginConfig { it.copy(videoLutPreset = preset) }
+        postBanner("Applied LUT \"${lut.name}\" (${preset.displayName})")
+    }
+
+    fun connectObsWebSocket() {
+        val cfg = settings.value.pluginConfig
+        ObsPluginBridge.connect(cfg.obsWsHost, cfg.obsWsPort, cfg.obsWsPassword)
+    }
+
+    fun disconnectObsWebSocket() {
+        ObsPluginBridge.disconnect()
+    }
+
+    fun syncObsRemoteState() = ObsPluginBridge.requestRefreshState()
+    fun triggerObsRemoteRecordToggle() = ObsPluginBridge.sendToggleRecord()
+    fun triggerObsRemoteReplaySave() = ObsPluginBridge.sendSaveReplayBuffer()
+    fun selectObsRemoteScene(sceneName: String) = ObsPluginBridge.sendSetProgramScene(sceneName)
+
+    fun exportObsCollectionToUri(uri: Uri) {
+        viewModelScope.launch {
+            val json = ObsSceneCollectionCodec.exportToObsJson(
+                collectionName = "DualScreen_${settings.value.activeProfileName}",
+                scenes = scenes.value,
+                allSources = allSources.value,
+                pluginConfig = settings.value.pluginConfig
+            )
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("Cannot write destination file")
+                }
+            }
+            res.onSuccess { postBanner("Exported OBS Studio Scene Collection (.json)") }
+                .onFailure { postBanner("Export failed: ${it.message}") }
+        }
+    }
+
+    fun importObsCollectionFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val raw = getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                        input.bufferedReader().readText()
+                    } ?: error("Cannot read selected file")
+                    val imported = ObsSceneCollectionCodec.importFromObsJson(raw)
+                    if (imported.scenes.isEmpty()) error("No OBS scenes found in JSON")
+                    val firstId = repository.importObsCollection(imported)
+                    imported.pluginConfig?.let { pc ->
+                        prefsRepo.update { s -> s.copy(pluginConfig = pc) }
+                    }
+                    imported to firstId
+                }
+            }
+            res.onSuccess { (imported, firstId) ->
+                if (firstId != null) selectPreviewScene(firstId)
+                postBanner("Imported ${imported.scenes.size} scenes from \"${imported.collectionName}\"")
+            }.onFailure { err ->
+                postBanner("OBS JSON import failed: ${err.message}")
+            }
+        }
+    }
+
+    fun prepareForAppExit(stopCapture: Boolean, closeFloatingWidget: Boolean) {
+        cancelCountdown()
+        audioMeter.stopMonitoring()
+        _uiState.update { it.copy(isAudioMonitorEnabled = false) }
+        if (closeFloatingWidget && captureState.value.isFloatingWidgetVisible) {
+            hideFloatingWidget()
+        }
+        if (stopCapture && captureState.value.status != CaptureStatus.IDLE) {
+            stopRecording()
+        }
+        if (stopCapture) {
+            ObsPluginBridge.disconnect(silent = true)
+        }
+    }
+
     override fun onCleared() {
+        ObsPluginBridge.disconnect(silent = true)
         audioMeter.release()
+        inputPeripherals.release()
         super.onCleared()
     }
 }

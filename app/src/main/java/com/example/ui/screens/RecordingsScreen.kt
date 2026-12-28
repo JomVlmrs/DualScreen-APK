@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
@@ -46,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -69,6 +72,8 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.capture.DualScreenCaptureService
 import com.example.data.RecordingEntity
+import com.example.input.HotkeyCaptureBridge
+import com.example.ui.components.VideoPreviewDialog
 import com.example.ui.theme.MonoMetricStyle
 import com.example.ui.theme.StudioBorderSubtle
 import com.example.ui.theme.StudioSurface
@@ -100,8 +105,30 @@ fun RecordingsScreen(
 ) {
     val context = LocalContext.current
     var filter by remember { mutableStateOf(RecordingFilter.ALL) }
+    var previewTarget by remember { mutableStateOf<RecordingEntity?>(null) }
     var renameTarget by remember { mutableStateOf<RecordingEntity?>(null) }
     var deleteTarget by remember { mutableStateOf<RecordingEntity?>(null) }
+
+    val openExternalPlayer: (RecordingEntity) -> Unit = { recording ->
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(recording.mediaUri), "video/mp4")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    val shareRecording: (RecordingEntity) -> Unit = { recording ->
+        runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, Uri.parse(recording.mediaUri))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Share ${recording.title}"))
+        }
+    }
 
     val filtered = remember(recordings, filter) {
         when (filter) {
@@ -176,25 +203,9 @@ fun RecordingsScreen(
                 items(filtered, key = { it.id }) { recording ->
                     RecordingItemCard(
                         recording = recording,
-                        onPlay = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(recording.mediaUri), "video/mp4")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(intent)
-                            }
-                        },
-                        onShare = {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "video/mp4"
-                                    putExtra(Intent.EXTRA_STREAM, Uri.parse(recording.mediaUri))
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(intent, "Share ${recording.title}"))
-                            }
-                        },
+                        onPlay = { previewTarget = recording },
+                        onOpenExternal = { openExternalPlayer(recording) },
+                        onShare = { shareRecording(recording) },
                         onRename = { renameTarget = recording },
                         onDelete = { deleteTarget = recording }
                     )
@@ -205,6 +216,9 @@ fun RecordingsScreen(
 
     renameTarget?.let { target ->
         var newName by remember(target.id) { mutableStateOf(target.title) }
+        DisposableEffect(target.id) {
+            onDispose { HotkeyCaptureBridge.isTextInputFocused = false }
+        }
         AlertDialog(
             onDismissRequest = { renameTarget = null },
             title = { Text("Rename Recording") },
@@ -214,7 +228,9 @@ fun RecordingsScreen(
                     onValueChange = { newName = it },
                     label = { Text("Title") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
                 )
             },
             confirmButton = {
@@ -248,12 +264,22 @@ fun RecordingsScreen(
             }
         )
     }
+
+    previewTarget?.let { target ->
+        VideoPreviewDialog(
+            recording = target,
+            onDismiss = { previewTarget = null },
+            onShare = { shareRecording(target) },
+            onOpenExternal = { openExternalPlayer(target) }
+        )
+    }
 }
 
 @Composable
 private fun RecordingItemCard(
     recording: RecordingEntity,
     onPlay: () -> Unit,
+    onOpenExternal: () -> Unit,
     onShare: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit
@@ -398,6 +424,14 @@ private fun RecordingItemCard(
                             Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Open External") },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenExternal()
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("Rename") },
                                 leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },

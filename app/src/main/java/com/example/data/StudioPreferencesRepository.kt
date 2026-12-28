@@ -5,9 +5,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.plugins.ObsPluginConfig
+import com.example.plugins.VideoLutPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -51,6 +54,12 @@ data class StudioSettings(
     // Transitions
     val transitionType: TransitionType = TransitionType.FADE,
     val transitionDurationMs: Int = 350,
+    // Hotkeys (Keyboard & Mouse OBS-style bindings)
+    val hotkeysEnabled: Boolean = true,
+    val hotkeyBindingsRaw: String = "",
+    // OBS Plugins & WebSocket Bridge
+    val pluginConfig: ObsPluginConfig = ObsPluginConfig(),
+    val defaultSceneSeeded: Boolean = false,
     // Active scene tracking
     val previewSceneId: Long = 0L,
     val programSceneId: Long = 0L
@@ -88,83 +97,77 @@ class StudioPreferencesRepository(private val context: Context) {
         val LOW_LATENCY = booleanPreferencesKey("low_latency")
         val TRANSITION_TYPE = stringPreferencesKey("transition_type")
         val TRANSITION_DURATION_MS = intPreferencesKey("transition_duration_ms")
+        val HOTKEYS_ENABLED = booleanPreferencesKey("hotkeys_enabled")
+        val HOTKEY_BINDINGS = stringPreferencesKey("hotkey_bindings_raw")
+        val PLUGIN_HIGH_PASS = booleanPreferencesKey("plugin_voice_high_pass")
+        val PLUGIN_VOICE_EQ = booleanPreferencesKey("plugin_voice_clarity_eq")
+        val PLUGIN_AUTO_DUCK = booleanPreferencesKey("plugin_auto_duck")
+        val PLUGIN_LUT = stringPreferencesKey("plugin_video_lut")
+        val PLUGIN_VIGNETTE = floatPreferencesKey("plugin_vignette")
+        val OBS_WS_HOST = stringPreferencesKey("obs_ws_host")
+        val OBS_WS_PORT = intPreferencesKey("obs_ws_port")
+        val OBS_WS_PASS = stringPreferencesKey("obs_ws_password")
+        val OBS_SYNC_MUTE = booleanPreferencesKey("obs_sync_mute")
+        val OBS_SYNC_REC = booleanPreferencesKey("obs_sync_rec")
+        val DEFAULT_SCENE_SEEDED = booleanPreferencesKey("default_scene_seeded")
     }
 
-    val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
-        StudioSettings(
-            studioModeEnabled = prefs[Keys.STUDIO_MODE] ?: true,
-            midnightMode = prefs[Keys.MIDNIGHT_MODE] ?: false,
-            countdownSeconds = prefs[Keys.COUNTDOWN_SEC] ?: 3,
-            confirmOnStop = prefs[Keys.CONFIRM_ON_STOP] ?: false,
-            keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
-            autoStopOnScreenOff = prefs[Keys.AUTO_STOP_SCREEN_OFF] ?: true,
-            widgetVisibilityMode = prefs[Keys.WIDGET_VISIBILITY] ?: "AUTO_HIDE",
-            activeProfileName = prefs[Keys.PROFILE_NAME] ?: "Default 1080p60",
-            resolutionPreset = runCatching {
-                ResolutionPreset.valueOf(prefs[Keys.RESOLUTION] ?: ResolutionPreset.FHD_1080.name)
-            }.getOrDefault(ResolutionPreset.FHD_1080),
-            fps = prefs[Keys.FPS] ?: 60,
-            orientation = prefs[Keys.ORIENTATION] ?: "Auto",
-            downscaleFilter = prefs[Keys.DOWNSCALE_FILTER] ?: "Bicubic",
-            colorFormat = prefs[Keys.COLOR_FORMAT] ?: "NV12",
-            encoder = prefs[Keys.ENCODER] ?: "H.264 AVC",
-            rateControl = prefs[Keys.RATE_CONTROL] ?: "CBR",
-            videoBitrateMbps = prefs[Keys.VIDEO_BITRATE_MBPS] ?: 8,
-            keyframeIntervalSec = prefs[Keys.KEYFRAME_SEC] ?: 2,
-            replayBufferSec = prefs[Keys.REPLAY_BUFFER_SEC] ?: 30,
-            captureMic = prefs[Keys.CAPTURE_MIC] ?: true,
-            captureInternalAudio = prefs[Keys.CAPTURE_INTERNAL] ?: true,
-            sampleRateHz = prefs[Keys.SAMPLE_RATE] ?: 48000,
-            audioChannels = prefs[Keys.AUDIO_CHANNELS] ?: "Stereo",
-            audioBitrateKbps = prefs[Keys.AUDIO_BITRATE_KBPS] ?: 192,
-            streamService = prefs[Keys.STREAM_SERVICE] ?: "Custom RTMP",
-            streamServerUrl = prefs[Keys.STREAM_SERVER_URL] ?: "",
-            streamKey = prefs[Keys.STREAM_KEY] ?: "",
-            lowLatencyMode = prefs[Keys.LOW_LATENCY] ?: true,
-            transitionType = runCatching {
-                TransitionType.valueOf(prefs[Keys.TRANSITION_TYPE] ?: TransitionType.FADE.name)
-            }.getOrDefault(TransitionType.FADE),
-            transitionDurationMs = prefs[Keys.TRANSITION_DURATION_MS] ?: 350
-        )
-    }
+    private fun readSettings(prefs: Preferences): StudioSettings = StudioSettings(
+        studioModeEnabled = prefs[Keys.STUDIO_MODE] ?: false,
+        midnightMode = prefs[Keys.MIDNIGHT_MODE] ?: false,
+        countdownSeconds = prefs[Keys.COUNTDOWN_SEC] ?: 3,
+        confirmOnStop = prefs[Keys.CONFIRM_ON_STOP] ?: false,
+        keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
+        autoStopOnScreenOff = prefs[Keys.AUTO_STOP_SCREEN_OFF] ?: true,
+        widgetVisibilityMode = prefs[Keys.WIDGET_VISIBILITY] ?: "AUTO_HIDE",
+        activeProfileName = prefs[Keys.PROFILE_NAME] ?: "Default 1080p60",
+        resolutionPreset = runCatching {
+            ResolutionPreset.valueOf(prefs[Keys.RESOLUTION] ?: ResolutionPreset.FHD_1080.name)
+        }.getOrDefault(ResolutionPreset.FHD_1080),
+        fps = prefs[Keys.FPS] ?: 60,
+        orientation = prefs[Keys.ORIENTATION] ?: "Auto",
+        downscaleFilter = prefs[Keys.DOWNSCALE_FILTER] ?: "Bicubic",
+        colorFormat = prefs[Keys.COLOR_FORMAT] ?: "NV12",
+        encoder = prefs[Keys.ENCODER] ?: "H.264 AVC",
+        rateControl = prefs[Keys.RATE_CONTROL] ?: "CBR",
+        videoBitrateMbps = prefs[Keys.VIDEO_BITRATE_MBPS] ?: 8,
+        keyframeIntervalSec = prefs[Keys.KEYFRAME_SEC] ?: 2,
+        replayBufferSec = prefs[Keys.REPLAY_BUFFER_SEC] ?: 30,
+        captureMic = prefs[Keys.CAPTURE_MIC] ?: true,
+        captureInternalAudio = prefs[Keys.CAPTURE_INTERNAL] ?: true,
+        sampleRateHz = prefs[Keys.SAMPLE_RATE] ?: 48000,
+        audioChannels = prefs[Keys.AUDIO_CHANNELS] ?: "Stereo",
+        audioBitrateKbps = prefs[Keys.AUDIO_BITRATE_KBPS] ?: 192,
+        streamService = prefs[Keys.STREAM_SERVICE] ?: "Custom RTMP",
+        streamServerUrl = prefs[Keys.STREAM_SERVER_URL] ?: "",
+        streamKey = prefs[Keys.STREAM_KEY] ?: "",
+        lowLatencyMode = prefs[Keys.LOW_LATENCY] ?: true,
+        transitionType = runCatching {
+            TransitionType.valueOf(prefs[Keys.TRANSITION_TYPE] ?: TransitionType.FADE.name)
+        }.getOrDefault(TransitionType.FADE),
+        transitionDurationMs = prefs[Keys.TRANSITION_DURATION_MS] ?: 350,
+        hotkeysEnabled = prefs[Keys.HOTKEYS_ENABLED] ?: true,
+        hotkeyBindingsRaw = prefs[Keys.HOTKEY_BINDINGS] ?: "",
+        pluginConfig = ObsPluginConfig(
+            voiceHighPassEnabled = prefs[Keys.PLUGIN_HIGH_PASS] ?: true,
+            voiceClarityEqEnabled = prefs[Keys.PLUGIN_VOICE_EQ] ?: true,
+            storytellingAutoDuckEnabled = prefs[Keys.PLUGIN_AUTO_DUCK] ?: true,
+            videoLutPreset = VideoLutPreset.fromId(prefs[Keys.PLUGIN_LUT]),
+            vignetteStrength = (prefs[Keys.PLUGIN_VIGNETTE] ?: 0f).coerceIn(0f, 0.75f),
+            obsWsHost = prefs[Keys.OBS_WS_HOST] ?: "192.168.1.100",
+            obsWsPort = prefs[Keys.OBS_WS_PORT] ?: 4455,
+            obsWsPassword = prefs[Keys.OBS_WS_PASS] ?: "",
+            syncMuteWithObs = prefs[Keys.OBS_SYNC_MUTE] ?: true,
+            syncRecordWithObs = prefs[Keys.OBS_SYNC_REC] ?: false
+        ),
+        defaultSceneSeeded = prefs[Keys.DEFAULT_SCENE_SEEDED] ?: false
+    )
+
+    val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map(::readSettings)
 
     suspend fun update(transform: (StudioSettings) -> StudioSettings) {
         context.studioDataStore.edit { prefs ->
-            val current = StudioSettings(
-                studioModeEnabled = prefs[Keys.STUDIO_MODE] ?: false,
-                midnightMode = prefs[Keys.MIDNIGHT_MODE] ?: false,
-                countdownSeconds = prefs[Keys.COUNTDOWN_SEC] ?: 3,
-                confirmOnStop = prefs[Keys.CONFIRM_ON_STOP] ?: false,
-                keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: true,
-                autoStopOnScreenOff = prefs[Keys.AUTO_STOP_SCREEN_OFF] ?: true,
-                widgetVisibilityMode = prefs[Keys.WIDGET_VISIBILITY] ?: "AUTO_HIDE",
-                activeProfileName = prefs[Keys.PROFILE_NAME] ?: "Default 1080p60",
-                resolutionPreset = runCatching {
-                    ResolutionPreset.valueOf(prefs[Keys.RESOLUTION] ?: ResolutionPreset.FHD_1080.name)
-                }.getOrDefault(ResolutionPreset.FHD_1080),
-                fps = prefs[Keys.FPS] ?: 60,
-                orientation = prefs[Keys.ORIENTATION] ?: "Auto",
-                downscaleFilter = prefs[Keys.DOWNSCALE_FILTER] ?: "Bicubic",
-                colorFormat = prefs[Keys.COLOR_FORMAT] ?: "NV12",
-                encoder = prefs[Keys.ENCODER] ?: "H.264 AVC",
-                rateControl = prefs[Keys.RATE_CONTROL] ?: "CBR",
-                videoBitrateMbps = prefs[Keys.VIDEO_BITRATE_MBPS] ?: 8,
-                keyframeIntervalSec = prefs[Keys.KEYFRAME_SEC] ?: 2,
-                replayBufferSec = prefs[Keys.REPLAY_BUFFER_SEC] ?: 30,
-                captureMic = prefs[Keys.CAPTURE_MIC] ?: true,
-                captureInternalAudio = prefs[Keys.CAPTURE_INTERNAL] ?: true,
-                sampleRateHz = prefs[Keys.SAMPLE_RATE] ?: 48000,
-                audioChannels = prefs[Keys.AUDIO_CHANNELS] ?: "Stereo",
-                audioBitrateKbps = prefs[Keys.AUDIO_BITRATE_KBPS] ?: 192,
-                streamService = prefs[Keys.STREAM_SERVICE] ?: "Custom RTMP",
-                streamServerUrl = prefs[Keys.STREAM_SERVER_URL] ?: "",
-                streamKey = prefs[Keys.STREAM_KEY] ?: "",
-                lowLatencyMode = prefs[Keys.LOW_LATENCY] ?: true,
-                transitionType = runCatching {
-                    TransitionType.valueOf(prefs[Keys.TRANSITION_TYPE] ?: TransitionType.FADE.name)
-                }.getOrDefault(TransitionType.FADE),
-                transitionDurationMs = prefs[Keys.TRANSITION_DURATION_MS] ?: 350
-            )
+            val current = readSettings(prefs)
             val next = transform(current)
             prefs[Keys.STUDIO_MODE] = next.studioModeEnabled
             prefs[Keys.MIDNIGHT_MODE] = next.midnightMode
@@ -195,6 +198,19 @@ class StudioPreferencesRepository(private val context: Context) {
             prefs[Keys.LOW_LATENCY] = next.lowLatencyMode
             prefs[Keys.TRANSITION_TYPE] = next.transitionType.name
             prefs[Keys.TRANSITION_DURATION_MS] = next.transitionDurationMs
+            prefs[Keys.HOTKEYS_ENABLED] = next.hotkeysEnabled
+            prefs[Keys.HOTKEY_BINDINGS] = next.hotkeyBindingsRaw
+            prefs[Keys.PLUGIN_HIGH_PASS] = next.pluginConfig.voiceHighPassEnabled
+            prefs[Keys.PLUGIN_VOICE_EQ] = next.pluginConfig.voiceClarityEqEnabled
+            prefs[Keys.PLUGIN_AUTO_DUCK] = next.pluginConfig.storytellingAutoDuckEnabled
+            prefs[Keys.PLUGIN_LUT] = next.pluginConfig.videoLutPreset.id
+            prefs[Keys.PLUGIN_VIGNETTE] = next.pluginConfig.vignetteStrength
+            prefs[Keys.OBS_WS_HOST] = next.pluginConfig.obsWsHost
+            prefs[Keys.OBS_WS_PORT] = next.pluginConfig.obsWsPort
+            prefs[Keys.OBS_WS_PASS] = next.pluginConfig.obsWsPassword
+            prefs[Keys.OBS_SYNC_MUTE] = next.pluginConfig.syncMuteWithObs
+            prefs[Keys.OBS_SYNC_REC] = next.pluginConfig.syncRecordWithObs
+            prefs[Keys.DEFAULT_SCENE_SEEDED] = next.defaultSceneSeeded
         }
     }
 }

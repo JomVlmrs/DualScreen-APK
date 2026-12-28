@@ -210,12 +210,12 @@ class FloatingWidgetService : Service() {
         }
 
         val quickMicBtn = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
-            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            setPadding(dp(7), dp(7), dp(7), dp(7))
             scaleType = ImageView.ScaleType.FIT_CENTER
             setImageResource(R.drawable.ic_widget_mic_on)
             background = circleBg("#10B981", "#6EE7B7", strokeDp = 1)
-            contentDescription = "Toggle microphone mute"
+            contentDescription = "Toggle microphone mute for cutscenes"
             setOnClickListener { toggleMicMute() }
         }
         bubbleMicButton = quickMicBtn
@@ -435,8 +435,9 @@ class FloatingWidgetService : Service() {
                     if (abs(dx) > 10 || abs(dy) > 10) {
                         moved = true
                     }
-                    params.x = initialX + dx
-                    params.y = initialY + dy
+                    val dm = resources.displayMetrics
+                    params.x = (initialX + dx).coerceIn(0, (dm.widthPixels - dp(80)).coerceAtLeast(0))
+                    params.y = (initialY + dy).coerceIn(0, (dm.heightPixels - dp(60)).coerceAtLeast(0))
                     rootContainer?.let { runCatching { windowManager.updateViewLayout(it, params) } }
                     true
                 }
@@ -459,6 +460,8 @@ class FloatingWidgetService : Service() {
                 val isReplay = st.status == CaptureStatus.REPLAY_BUFFER
                 val activeCapture = isRec || isPaused || isReplay || st.isRecordingPreparing
 
+                val isMuted = st.isMicMutedQuick
+
                 // Apply recording visibility mode dynamically
                 rootContainer?.let { container ->
                     when {
@@ -469,7 +472,8 @@ class FloatingWidgetService : Service() {
                         }
                         activeCapture && st.widgetVisibilityMode == WidgetRecordingVisibility.GHOST -> {
                             container.visibility = View.VISIBLE
-                            container.alpha = 0.25f
+                            // Keep muted warning clearer so creator remembers to unmute after cutscene
+                            container.alpha = if (isMuted) 0.78f else 0.42f
                             isExpanded = false
                             expandedPanel?.visibility = View.GONE
                         }
@@ -494,7 +498,6 @@ class FloatingWidgetService : Service() {
                 }
 
                 // Clear visual indication for Mic Mute / Unmute on BOTH collapsed pill and expanded panel
-                val isMuted = st.isMicMutedQuick
                 val borderStrokeHex = when {
                     isMuted -> "#FF3B5C"
                     isRec -> "#FF3B5C"

@@ -8,14 +8,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.AudioManager
-import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
@@ -43,10 +40,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.log10
 
 class DualScreenCaptureService : Service() {
 
@@ -67,6 +64,8 @@ class DualScreenCaptureService : Service() {
         const val EXTRA_SAMPLE_RATE = "extra_sample_rate"
         const val EXTRA_ENCODER = "extra_encoder"
         const val EXTRA_CAPTURE_MIC = "extra_capture_mic"
+        const val EXTRA_CAPTURE_INTERNAL = "extra_capture_internal"
+        const val EXTRA_AUDIO_CHANNELS = "extra_audio_channels"
         const val EXTRA_PREFERRED_MIC_ID = "extra_preferred_mic_id"
         const val EXTRA_IS_REPLAY_MODE = "extra_is_replay_mode"
         const val EXTRA_REPLAY_SEC = "extra_replay_sec"
@@ -88,7 +87,8 @@ class DualScreenCaptureService : Service() {
     private var timerJob: Job? = null
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var mediaRecorder: MediaRecorder? = null
+    private var glCompositor: GlSceneCompositor? = null
+    private var recorderEngine: MediaCodecRecorderEngine? = null
     private var outputUri: Uri? = null
     private var outputPfd: ParcelFileDescriptor? = null
 
@@ -101,11 +101,9 @@ class DualScreenCaptureService : Service() {
     private var isReplayMode: Boolean = false
     private var isMicEnabled: Boolean = false
     private var isPaused: Boolean = false
+    private var isStopping: Boolean = false
     private var startedAtRealtimeMs: Long = 0L
     private var accumulatedElapsedMs: Long = 0L
-    private var smoothedPeak: Float = 0f
-    private var didApplyMicMute: Boolean = false
-    private lateinit var audioManager: AudioManager
 
     private var currentTitle: String = "DualScreen"
 
@@ -129,7 +127,6 @@ class DualScreenCaptureService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        audioManager = getSystemService(AudioManager::class.java)
         createNotificationChannel()
     }
 
@@ -156,7 +153,7 @@ class DualScreenCaptureService : Service() {
     }
 
     private fun handleStart(intent: Intent) {
-        if (mediaProjection != null) return
+        if (mediaProjection != null || isStopping) return
 
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -172,8 +169,8 @@ class DualScreenCaptureService : Service() {
             return
         }
 
-        // Stop idle audio monitoring so MediaRecorder has exclusive access to mic
-        (application as DualScreenApp).container.audioMeterManager.stopMonitoring()
+        // Stop idle audio monitoring synchronously so AudioRecord inside recorder engine has exclusive mic access
+        (application as DualScreenApp).container.audioMeterManager.stopMonitoringAndWait()
 
         activeSceneName = intent.getStringExtra(EXTRA_SCENE_NAME) ?: "Gameplay + Cam"
         val requestedShortEdge = intent.getIntExtra(EXTRA_SHORT_EDGE, 1080)
@@ -183,6 +180,8 @@ class DualScreenCaptureService : Service() {
         val sampleRate = intent.getIntExtra(EXTRA_SAMPLE_RATE, 48000)
         targetEncoder = intent.getStringExtra(EXTRA_ENCODER) ?: "H.264 AVC"
         val wantsMic = intent.getBooleanExtra(EXTRA_CAPTURE_MIC, true)
+        val wantsInternalAudio = intent.getBooleanExtra(EXTRA_CAPTURE_INTERNAL, true)
+        val requestedStereo = (intent.getStringExtra(EXTRA_AUDIO_CHANNELS) ?: "Stereo").equals("Stereo", ignoreCase = true)
         val preferredMicId = intent.getIntExtra(EXTRA_PREFERRED_MIC_ID, -1).takeIf { it > 0 }
         isReplayMode = intent.getBooleanExtra(EXTRA_IS_REPLAY_MODE, false)
         val replaySec = intent.getIntExtra(EXTRA_REPLAY_SEC, 30)
@@ -196,7 +195,6 @@ class DualScreenCaptureService : Service() {
         // Hide Auto-Hide floating widget BEFORE VirtualDisplay captures frame 1
         CaptureStateHolder.update { it.copy(isRecordingPreparing = true) }
 
-        // Start foreground service with proper API 34+ types ONLY after MediaProjection consent
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             if (isMicEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -236,24 +234,57 @@ class DualScreenCaptureService : Service() {
                 ?: throw IllegalStateException("Unable to create video output in MediaStore")
             outputUri = uri
 
-            val pfd = contentResolver.openFileDescriptor(uri, "w")
-                ?: throw IllegalStateException("Unable to open output file descriptor")
+            val pfd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                contentResolver.openFileDescriptor(uri, "w")
+                    ?: throw IllegalStateException("Unable to open output file descriptor")
+            } else {
+                null
+            }
             outputPfd = pfd
 
-            val recorder = createMediaRecorder(
-                pfd = pfd,
+            val preferredDeviceInfo = if (preferredMicId != null) {
+                (application as DualScreenApp).container.audioMeterManager.resolveAudioDeviceInfo(preferredMicId)
+            } else {
+                null
+            }
+
+            val engine = MediaCodecRecorderEngine(
+                context = this,
+                outputUri = uri,
+                outputPfd = pfd,
                 width = targetWidth,
                 height = targetHeight,
                 fps = targetFps,
                 videoBitrateMbps = targetBitrateMbps,
                 audioBitrateKbps = audioBitrateKbps,
-                sampleRate = sampleRate,
-                encoder = targetEncoder,
+                requestedSampleRate = sampleRate,
+                encoderPreference = targetEncoder,
                 includeMic = isMicEnabled,
-                preferredMicId = preferredMicId
+                includeInternalAudio = wantsInternalAudio,
+                requestedStereo = requestedStereo,
+                mediaProjection = projection,
+                preferredMicDevice = preferredDeviceInfo
             )
-            mediaRecorder = recorder
-            recorder.prepare()
+            recorderEngine = engine
+            val encoderSurface = engine.prepare()
+            targetEncoder = engine.resolvedEncoderLabel
+
+            // Try live OBS GL scene compositor; safely fall back to direct surface if EGL fails on exotic GPUs
+            val virtualDisplaySurface = runCatching {
+                val compositor = GlSceneCompositor(
+                    context = this,
+                    encoderInputSurface = encoderSurface,
+                    width = targetWidth,
+                    height = targetHeight,
+                    fps = targetFps
+                )
+                val surf = compositor.startAndGetInputSurface()
+                glCompositor = compositor
+                surf
+            }.getOrElse {
+                glCompositor = null
+                encoderSurface
+            }
 
             val dpi = resources.configuration.densityDpi.coerceAtLeast(DisplayMetrics.DENSITY_MEDIUM)
             virtualDisplay = projection.createVirtualDisplay(
@@ -262,26 +293,15 @@ class DualScreenCaptureService : Service() {
                 targetHeight,
                 dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                recorder.surface,
+                virtualDisplaySurface,
                 null,
                 null
             )
 
-            recorder.start()
+            engine.start()
             isPaused = false
             accumulatedElapsedMs = 0L
             startedAtRealtimeMs = SystemClock.elapsedRealtime()
-
-            val initialMuted = CaptureStateHolder.state.value.isMicMutedQuick
-            if (isMicEnabled && initialMuted) {
-                runCatching {
-                    audioManager.isMicrophoneMute = true
-                    didApplyMicMute = true
-                }
-            } else {
-                runCatching { audioManager.isMicrophoneMute = false }
-                didApplyMicMute = false
-            }
 
             CaptureStateHolder.update {
                 it.copy(
@@ -301,7 +321,7 @@ class DualScreenCaptureService : Service() {
                 )
             }
 
-            startTelemetryLoop()
+            startTimerLoop()
         } catch (e: Exception) {
             releaseResources(deletePending = true)
             CaptureStateHolder.resetToIdle(
@@ -340,60 +360,6 @@ class DualScreenCaptureService : Service() {
         return if (clamped % 2 == 0) clamped else clamped - 1
     }
 
-    private fun createMediaRecorder(
-        pfd: ParcelFileDescriptor,
-        width: Int,
-        height: Int,
-        fps: Int,
-        videoBitrateMbps: Int,
-        audioBitrateKbps: Int,
-        sampleRate: Int,
-        encoder: String,
-        includeMic: Boolean,
-        preferredMicId: Int?
-    ): MediaRecorder {
-        val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(this)
-        } else {
-            @Suppress("DEPRECATION")
-            MediaRecorder()
-        }
-
-        recorder.apply {
-            if (includeMic) {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-            }
-            setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setOutputFile(pfd.fileDescriptor)
-            setVideoSize(width, height)
-            setVideoFrameRate(fps)
-            setVideoEncodingBitRate(videoBitrateMbps * 1_000_000)
-
-            val useHevc = encoder.contains("265") || encoder.contains("HEVC")
-            val videoEncoder = if (useHevc && DeviceCapabilities.supportsHevcEncoder()) {
-                MediaRecorder.VideoEncoder.HEVC
-            } else {
-                targetEncoder = "H.264 AVC"
-                MediaRecorder.VideoEncoder.H264
-            }
-            setVideoEncoder(videoEncoder)
-
-            if (includeMic) {
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioEncodingBitRate(audioBitrateKbps * 1000)
-                setAudioSamplingRate(sampleRate)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && preferredMicId != null) {
-                    val deviceInfo = (application as DualScreenApp).container.audioMeterManager.resolveAudioDeviceInfo(preferredMicId)
-                    if (deviceInfo != null) {
-                        runCatching { setPreferredDevice(deviceInfo) }
-                    }
-                }
-            }
-        }
-        return recorder
-    }
-
     private fun createVideoMediaStoreEntry(displayTitle: String): Uri? {
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "$displayTitle.mp4")
@@ -413,48 +379,41 @@ class DualScreenCaptureService : Service() {
     }
 
     private fun togglePauseResume() {
-        val recorder = mediaRecorder ?: return
-        if (isReplayMode) return
-        try {
-            if (!isPaused) {
-                recorder.pause()
-                accumulatedElapsedMs += SystemClock.elapsedRealtime() - startedAtRealtimeMs
-                isPaused = true
-                CaptureStateHolder.update {
-                    it.copy(
-                        status = CaptureStatus.PAUSED,
-                        elapsedMs = accumulatedElapsedMs,
-                        micDbNormalized = 0f
-                    )
-                }
-                updateNotification(
-                    getString(R.string.notification_paused_title),
-                    "$activeSceneName • ${formatTimecode(accumulatedElapsedMs)}"
-                )
-            } else {
-                recorder.resume()
-                startedAtRealtimeMs = SystemClock.elapsedRealtime()
-                isPaused = false
-                CaptureStateHolder.update { it.copy(status = CaptureStatus.RECORDING) }
-                updateNotification(
-                    getString(R.string.notification_recording_title),
-                    "$activeSceneName • ${formatTimecode(accumulatedElapsedMs)}"
+        val engine = recorderEngine ?: return
+        if (isReplayMode || isStopping) return
+        if (!isPaused) {
+            glCompositor?.setPaused(true)
+            engine.setPaused(true)
+            accumulatedElapsedMs += SystemClock.elapsedRealtime() - startedAtRealtimeMs
+            isPaused = true
+            CaptureStateHolder.update {
+                it.copy(
+                    status = CaptureStatus.PAUSED,
+                    elapsedMs = accumulatedElapsedMs,
+                    micDbNormalized = 0f,
+                    micLeftNormalized = 0f,
+                    micRightNormalized = 0f
                 )
             }
-        } catch (_: Exception) {
-            // Device may not support pause/resume safely
+            updateNotification(
+                getString(R.string.notification_paused_title),
+                "$activeSceneName • ${formatTimecode(accumulatedElapsedMs)}"
+            )
+        } else {
+            glCompositor?.setPaused(false)
+            engine.setPaused(false)
+            startedAtRealtimeMs = SystemClock.elapsedRealtime()
+            isPaused = false
+            CaptureStateHolder.update { it.copy(status = CaptureStatus.RECORDING) }
+            updateNotification(
+                getString(R.string.notification_recording_title),
+                "$activeSceneName • ${formatTimecode(accumulatedElapsedMs)}"
+            )
         }
     }
 
     private fun toggleMicMute(explicitMuted: Boolean? = null) {
         val nextMuted = explicitMuted ?: !CaptureStateHolder.state.value.isMicMutedQuick
-        runCatching {
-            audioManager.isMicrophoneMute = nextMuted
-            didApplyMicMute = nextMuted
-        }
-        if (nextMuted) {
-            smoothedPeak = 0f
-        }
         CaptureStateHolder.update {
             it.copy(
                 isMicMutedQuick = nextMuted,
@@ -481,46 +440,31 @@ class DualScreenCaptureService : Service() {
         updateNotification(title, "$activeSceneName • ${formatTimecode(elapsed)}")
     }
 
-    private fun startTelemetryLoop() {
+    private fun startTimerLoop() {
         timerJob?.cancel()
         var tickCount = 0
         timerJob = serviceScope.launch {
             while (isActive) {
                 if (!isPaused) {
                     val elapsed = accumulatedElapsedMs + (SystemClock.elapsedRealtime() - startedAtRealtimeMs)
-                    val mutedNow = CaptureStateHolder.state.value.isMicMutedQuick
-                    var normLevel = 0f
-                    var dbVal = -60f
-                    var sigStatus = SignalStatus.OFF
-                    if (isMicEnabled && !mutedNow) {
-                        val amp = runCatching { mediaRecorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-                        if (amp > 1) {
-                            dbVal = (20.0 * log10(amp / 32767.0)).toFloat()
-                            normLevel = ((dbVal + 60f) / 60f).coerceIn(0f, 1f)
+                    CaptureStateHolder.update { state ->
+                        if (!isMicEnabled) {
+                            state.copy(
+                                elapsedMs = elapsed,
+                                micDbNormalized = 0f,
+                                micLeftNormalized = 0f,
+                                micRightNormalized = 0f,
+                                micPeakNormalized = 0f,
+                                micPeakLeftNormalized = 0f,
+                                micPeakRightNormalized = 0f,
+                                micDbValue = -60f,
+                                signalStatus = SignalStatus.OFF
+                            )
+                        } else {
+                            state.copy(elapsedMs = elapsed)
                         }
-                        smoothedPeak = if (normLevel > smoothedPeak) normLevel else smoothedPeak * 0.90f
-                        sigStatus = when {
-                            normLevel >= 0.93f -> SignalStatus.CLIPPING
-                            normLevel >= 0.14f -> SignalStatus.ACTIVE
-                            else -> SignalStatus.SILENCE
-                        }
-                    } else {
-                        smoothedPeak = 0f
                     }
-                    CaptureStateHolder.update {
-                        it.copy(
-                            elapsedMs = elapsed,
-                            micDbNormalized = normLevel,
-                            micLeftNormalized = normLevel,
-                            micRightNormalized = normLevel,
-                            micPeakNormalized = smoothedPeak,
-                            micPeakLeftNormalized = smoothedPeak,
-                            micPeakRightNormalized = smoothedPeak,
-                            micDbValue = dbVal,
-                            signalStatus = sigStatus
-                        )
-                    }
-                    if (tickCount % 8 == 0) {
+                    if (tickCount % 4 == 0) {
                         val title = if (isReplayMode) {
                             getString(R.string.notification_replay_title)
                         } else {
@@ -530,16 +474,18 @@ class DualScreenCaptureService : Service() {
                     }
                 }
                 tickCount++
-                delay(125L)
+                delay(250L)
             }
         }
     }
 
     private fun stopAndFinalize(isReplayClip: Boolean = false, message: String? = null) {
-        if (mediaProjection == null && mediaRecorder == null) {
+        if (isStopping) return
+        if (mediaProjection == null && recorderEngine == null) {
             stopSelf()
             return
         }
+        isStopping = true
         timerJob?.cancel()
         timerJob = null
 
@@ -557,60 +503,72 @@ class DualScreenCaptureService : Service() {
         val savedEncoder = targetEncoder
         val savedScene = activeSceneName
 
-        releaseResources(deletePending = false)
-
-        if (savedUri != null) {
-            serviceScope.launch(Dispatchers.IO) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Video.Media.IS_PENDING, 0)
-                    }
-                    runCatching { contentResolver.update(savedUri, values, null, null) }
-                }
-
-                val sizeBytes = runCatching {
-                    contentResolver.openAssetFileDescriptor(savedUri, "r")?.use { it.length } ?: 0L
-                }.getOrDefault(0L).coerceAtLeast(0L)
-
-                if (sizeBytes > 0L) {
-                    val repo = (application as DualScreenApp).container.studioRepository
-                    repo.saveRecording(
-                        RecordingEntity(
-                            title = savedTitle,
-                            mediaUri = savedUri.toString(),
-                            durationMs = finalElapsedMs,
-                            fileSizeBytes = sizeBytes,
-                            width = savedWidth,
-                            height = savedHeight,
-                            fps = savedFps,
-                            bitrateKbps = savedBitrate,
-                            encoder = savedEncoder,
-                            sceneName = savedScene,
-                            isReplayClip = isReplayClip
-                        )
-                    )
-                }
-
-                val infoMsg = message ?: "Saved $savedTitle.mp4 to Movies/DualScreen"
-                CaptureStateHolder.resetToIdle(savedMessage = infoMsg)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+        serviceScope.launch {
+            val hadVideoFrames = withContext(Dispatchers.IO) {
+                releaseResources(deletePending = false)
             }
-        } else {
-            CaptureStateHolder.resetToIdle(savedMessage = message)
+
+            if (savedUri != null) {
+                withContext(Dispatchers.IO) {
+                    if (hadVideoFrames) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Video.Media.IS_PENDING, 0)
+                            }
+                            runCatching { contentResolver.update(savedUri, values, null, null) }
+                        }
+
+                        val sizeBytes = runCatching {
+                            contentResolver.openAssetFileDescriptor(savedUri, "r")?.use { it.length } ?: 0L
+                        }.getOrDefault(0L).coerceAtLeast(0L)
+
+                        if (sizeBytes > 0L) {
+                            val repo = (application as DualScreenApp).container.studioRepository
+                            repo.saveRecording(
+                                RecordingEntity(
+                                    title = savedTitle,
+                                    mediaUri = savedUri.toString(),
+                                    durationMs = finalElapsedMs,
+                                    fileSizeBytes = sizeBytes,
+                                    width = savedWidth,
+                                    height = savedHeight,
+                                    fps = savedFps,
+                                    bitrateKbps = savedBitrate,
+                                    encoder = savedEncoder,
+                                    sceneName = savedScene,
+                                    isReplayClip = isReplayClip
+                                )
+                            )
+                        }
+                    } else {
+                        runCatching { contentResolver.delete(savedUri, null, null) }
+                    }
+                }
+
+                val infoMsg = if (hadVideoFrames) {
+                    message ?: "Saved $savedTitle.mp4 to Movies/DualScreen"
+                } else {
+                    "Recording stopped before any video frames were captured."
+                }
+                CaptureStateHolder.resetToIdle(savedMessage = infoMsg)
+            } else {
+                CaptureStateHolder.resetToIdle(savedMessage = message)
+            }
+
+            isStopping = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
 
-    private fun releaseResources(deletePending: Boolean) {
-        val recorder = mediaRecorder
-        mediaRecorder = null
-        if (recorder != null) {
-            runCatching { recorder.stop() }
-            runCatching { recorder.reset() }
-            runCatching { recorder.release() }
-        }
+    private fun releaseResources(deletePending: Boolean): Boolean {
+        val compositor = glCompositor
+        glCompositor = null
+        runCatching { compositor?.release() }
+
+        val engine = recorderEngine
+        recorderEngine = null
+        val hadFrames = engine?.let { runCatching { it.stopAndRelease() }.getOrDefault(false) } ?: false
 
         virtualDisplay?.release()
         virtualDisplay = null
@@ -622,15 +580,11 @@ class DualScreenCaptureService : Service() {
         runCatching { outputPfd?.close() }
         outputPfd = null
 
-        if (didApplyMicMute || isMicEnabled) {
-            runCatching { audioManager.isMicrophoneMute = false }
-            didApplyMicMute = false
-        }
-
         if (deletePending) {
             outputUri?.let { uri -> runCatching { contentResolver.delete(uri, null, null) } }
         }
         outputUri = null
+        return hadFrames
     }
 
     private fun createNotificationChannel() {
@@ -727,12 +681,13 @@ class DualScreenCaptureService : Service() {
 
     override fun onDestroy() {
         timerJob?.cancel()
-        releaseResources(deletePending = false)
+        if (recorderEngine != null || mediaProjection != null) {
+            releaseResources(deletePending = false)
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    // Utility helper for quick one-shot formatting
     object Helpers {
         fun formatFileSize(bytes: Long): String {
             return when {

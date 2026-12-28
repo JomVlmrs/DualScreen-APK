@@ -21,7 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
@@ -56,6 +58,8 @@ class AudioMeterManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private var monitorJob: Job? = null
+    @Volatile
+    private var activeMonitorRecord: AudioRecord? = null
     private var smoothedPeakL: Float = 0f
     private var smoothedPeakR: Float = 0f
 
@@ -193,45 +197,107 @@ class AudioMeterManager(private val context: Context) {
             manager.getDevices(AudioManager.GET_DEVICES_INPUTS)
         }.getOrDefault(emptyArray())
 
-        val result = mutableListOf<DetectedMicDevice>()
+        var bestBuiltIn: DetectedMicDevice? = null
+        var bestBuiltInPriority = Int.MAX_VALUE
+        val externalByKey = linkedMapOf<String, DetectedMicDevice>()
+
         for (info in inputs) {
             val typeLabel = mapInputDeviceType(info.type) ?: continue
-            val isWired = info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
-            val isUsb = info.type == AudioDeviceInfo.TYPE_USB_DEVICE || info.type == AudioDeviceInfo.TYPE_USB_HEADSET || info.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
-            val isBt = info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || info.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            val isWired = info.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                info.type == AudioDeviceInfo.TYPE_LINE_ANALOG
+            val isUsb = info.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                info.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                info.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+            val isBt = info.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                info.type == AudioDeviceInfo.TYPE_BLE_HEADSET
             val isExternal = info.type != AudioDeviceInfo.TYPE_BUILTIN_MIC
-            val rawName = info.productName?.toString()?.trim().orEmpty()
-            val friendlyName = when {
-                info.type == AudioDeviceInfo.TYPE_BUILTIN_MIC -> {
-                    val loc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        when (info.address.lowercase()) {
-                            "bottom" -> " (Bottom)"
-                            "back" -> " (Back)"
-                            "top" -> " (Top)"
-                            else -> ""
-                        }
-                    } else ""
-                    "Built-in Mic$loc"
+            val sampleRates = info.sampleRates?.toList().orEmpty()
+
+            if (!isExternal) {
+                // Collapse all internal phone mic capsules (bottom/back/top/primary) into ONE Built-in Mic entry
+                val addr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    info.address.lowercase()
+                } else ""
+                val priority = when (addr) {
+                    "bottom", "" -> 0
+                    "top" -> 1
+                    else -> 2
                 }
-                rawName.isNotBlank() && !rawName.equals(Build.MODEL, ignoreCase = true) -> rawName
-                else -> typeLabel
-            }
-            result.add(
-                DetectedMicDevice(
+                if (bestBuiltIn == null || priority < bestBuiltInPriority) {
+                    bestBuiltInPriority = priority
+                    bestBuiltIn = DetectedMicDevice(
+                        id = info.id,
+                        name = "Built-in Mic",
+                        typeLabel = "Built-in Mic",
+                        isExternal = false,
+                        isBluetooth = false,
+                        isUsb = false,
+                        isWiredHeadset = false,
+                        sampleRates = sampleRates
+                    )
+                }
+            } else {
+                val rawName = info.productName?.toString()?.trim().orEmpty()
+                val hasCustomProductName = rawName.isNotBlank() &&
+                    !rawName.equals(Build.MODEL, ignoreCase = true) &&
+                    !rawName.equals("USB-Audio", ignoreCase = true)
+                val friendlyName = if (hasCustomProductName) rawName else typeLabel
+
+                val cleanedNameKey = rawName
+                    .lowercase()
+                    .replace("usb-audio", "")
+                    .replace(Regex("[^a-z0-9]"), "")
+                val normalizedNameKey = if (hasCustomProductName && cleanedNameKey.isNotBlank()) {
+                    cleanedNameKey
+                } else {
+                    "default"
+                }
+
+                // Android HALs often register multiple logical entries per physical mic:
+                // - Bluetooth: TYPE_BLUETOOTH_SCO + TYPE_BLE_HEADSET
+                // - Wired 3.5mm: TYPE_WIRED_HEADSET + TYPE_LINE_ANALOG
+                // - USB: TYPE_USB_HEADSET + TYPE_USB_DEVICE
+                val dedupKey = when {
+                    isWired -> "wired"
+                    isBt -> "bt"
+                    isUsb -> "usb"
+                    else -> "ext_$normalizedNameKey"
+                }
+
+                val priority = when (info.type) {
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET -> 0
+                    AudioDeviceInfo.TYPE_USB_HEADSET -> 0
+                    AudioDeviceInfo.TYPE_USB_DEVICE -> 1
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> 0
+                    AudioDeviceInfo.TYPE_BLE_HEADSET -> 1
+                    else -> 2
+                }
+
+                val candidate = DetectedMicDevice(
                     id = info.id,
                     name = friendlyName,
                     typeLabel = typeLabel,
-                    isExternal = isExternal,
+                    isExternal = true,
                     isBluetooth = isBt,
                     isUsb = isUsb,
                     isWiredHeadset = isWired,
-                    sampleRates = info.sampleRates?.toList().orEmpty()
+                    sampleRates = sampleRates
                 )
-            )
+                val existing = externalByKey[dedupKey]
+                val existingPriority = existing?.let {
+                    if (it.typeLabel == "Bluetooth Mic" || it.typeLabel == "Wired Headset Mic" || it.typeLabel == "USB Headset Mic") 0 else 1
+                } ?: Int.MAX_VALUE
+
+                if (existing == null || priority < existingPriority) {
+                    externalByKey[dedupKey] = candidate
+                }
+            }
         }
 
-        val distinctResult = result.distinctBy { it.id }
-            .sortedWith(compareByDescending<DetectedMicDevice> { it.isExternal }.thenBy { it.id })
+        val distinctResult = buildList {
+            addAll(externalByKey.values.sortedBy { it.id })
+            bestBuiltIn?.let { add(it) }
+        }
         _detectedMics.value = distinctResult
 
         val pref = _preferredDeviceId.value
@@ -315,6 +381,7 @@ class AudioMeterManager(private val context: Context) {
                 runCatching { recorder.setPreferredDevice(preferredInfo) }
             }
 
+            activeMonitorRecord = recorder
             try {
                 recorder.startRecording()
                 val samples = ShortArray(bufferSize / 2)
@@ -325,6 +392,25 @@ class AudioMeterManager(private val context: Context) {
                 while (isActive && CaptureStateHolder.state.value.status == CaptureStatus.IDLE) {
                     val read = recorder.read(samples, 0, samples.size)
                     if (read > 0) {
+                        val st = CaptureStateHolder.state.value
+                        if (st.isMicMutedQuick || st.isMasterMuted) {
+                            smoothedPeakL = 0f
+                            smoothedPeakR = 0f
+                            CaptureStateHolder.update {
+                                it.copy(
+                                    micDbNormalized = 0f,
+                                    micLeftNormalized = 0f,
+                                    micRightNormalized = 0f,
+                                    micPeakNormalized = 0f,
+                                    micPeakLeftNormalized = 0f,
+                                    micPeakRightNormalized = 0f,
+                                    micDbValue = -60f,
+                                    signalStatus = SignalStatus.OFF
+                                )
+                            }
+                            continue
+                        }
+
                         var sumSqL = 0.0
                         var sumSqR = 0.0
                         var maxL = 0
@@ -395,6 +481,7 @@ class AudioMeterManager(private val context: Context) {
             } catch (_: Exception) {
                 // Gracefully release
             } finally {
+                activeMonitorRecord = null
                 runCatching { recorder.stop() }
                 runCatching { recorder.release() }
                 if (CaptureStateHolder.state.value.status == CaptureStatus.IDLE) {
@@ -417,8 +504,12 @@ class AudioMeterManager(private val context: Context) {
     }
 
     fun stopMonitoring() {
-        monitorJob?.cancel()
+        val job = monitorJob
         monitorJob = null
+        job?.cancel()
+        activeMonitorRecord?.let { rec ->
+            runCatching { rec.stop() }
+        }
         smoothedPeakL = 0f
         smoothedPeakR = 0f
         if (CaptureStateHolder.state.value.status == CaptureStatus.IDLE) {
@@ -436,6 +527,21 @@ class AudioMeterManager(private val context: Context) {
                 )
             }
         }
+    }
+
+    fun stopMonitoringAndWait() {
+        val job = monitorJob
+        monitorJob = null
+        activeMonitorRecord?.let { rec ->
+            runCatching { rec.stop() }
+        }
+        if (job != null && job.isActive) {
+            runBlocking(Dispatchers.IO) {
+                runCatching { job.cancelAndJoin() }
+            }
+        }
+        smoothedPeakL = 0f
+        smoothedPeakR = 0f
     }
 
     fun release() {

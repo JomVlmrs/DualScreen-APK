@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.NetworkCheck
 import androidx.compose.material.icons.rounded.Output
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -46,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -64,9 +67,14 @@ import com.example.capture.DeviceCapabilities
 import com.example.capture.WidgetRecordingVisibility
 import com.example.data.ResolutionPreset
 import com.example.data.StudioSettings
+import com.example.input.ConnectedPeripheral
+import com.example.input.HotkeyAction
+import com.example.input.HotkeyBinding
+import com.example.input.HotkeyCaptureBridge
 import com.example.ui.StudioUiState
 import com.example.ui.components.FloatingWidgetAndroidNote
 import com.example.ui.components.FloatingWidgetModeOptionList
+import com.example.ui.components.HotkeysPanelContent
 import com.example.ui.theme.MonoMetricStyle
 import com.example.ui.theme.StudioBorderSubtle
 import com.example.ui.theme.StudioSurface
@@ -81,9 +89,13 @@ fun SettingsScreen(
     settings: StudioSettings,
     uiState: StudioUiState,
     isFloatingWidgetVisible: Boolean,
+    connectedPeripherals: List<ConnectedPeripheral>,
+    hotkeyBindings: Map<HotkeyAction, HotkeyBinding?>,
     onToggleFloatingWidget: () -> Unit,
     onUpdateSettings: ((StudioSettings) -> StudioSettings) -> Unit,
     onSetWidgetVisibilityMode: (WidgetRecordingVisibility) -> Unit,
+    onBindHotkey: (HotkeyAction, HotkeyBinding?) -> Unit,
+    onResetHotkeys: () -> Unit,
     onOptimizeDevice: () -> Unit,
     onApplyRedmiNote12: () -> Unit,
     onTestRtmp: () -> Unit,
@@ -93,6 +105,10 @@ fun SettingsScreen(
     val codecs = remember { DeviceCapabilities.inspectCodecs() }
     val hardware = remember(context) { DeviceCapabilities.inspectDevice(context) }
     var showStreamKey by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { HotkeyCaptureBridge.isTextInputFocused = false }
+    }
 
     LazyColumn(
         modifier = modifier
@@ -251,6 +267,22 @@ fun SettingsScreen(
                 )
 
                 FloatingWidgetAndroidNote()
+            }
+        }
+
+        // KEYBOARD & MOUSE HOTKEYS (OBS STUDIO STYLE)
+        item {
+            SettingsCard(title = "Hotkeys (Keyboard & Mouse)", icon = Icons.Rounded.Keyboard) {
+                HotkeysPanelContent(
+                    peripherals = connectedPeripherals,
+                    hotkeysEnabled = settings.hotkeysEnabled,
+                    bindings = hotkeyBindings,
+                    onToggleEnabled = { enabled ->
+                        onUpdateSettings { it.copy(hotkeysEnabled = enabled) }
+                    },
+                    onBindAction = onBindHotkey,
+                    onResetDefaults = onResetHotkeys
+                )
             }
         }
 
@@ -494,7 +526,10 @@ fun SettingsScreen(
                     label = { Text("Server URL") },
                     placeholder = { Text("rtmp://live.example.com/app") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("stream_server_url_input")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
+                        .testTag("stream_server_url_input")
                 )
                 OutlinedTextField(
                     value = settings.streamKey,
@@ -510,7 +545,9 @@ fun SettingsScreen(
                             )
                         }
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
                 )
                 SettingsSwitch(
                     title = "Low-Latency Mode",

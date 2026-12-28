@@ -9,15 +9,20 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Box
@@ -53,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -68,9 +74,17 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.capture.CaptureStatus
 import com.example.capture.FloatingWidgetService
+import com.example.input.HotkeyAction
+import com.example.input.HotkeyBinding
+import com.example.input.HotkeyCaptureBridge
+import com.example.input.InputTriggerType
 import com.example.ui.StudioViewModel
 import com.example.ui.components.DynamicBootScreen
+import com.example.ui.components.DynamicExitBootScreen
+import com.example.ui.components.ExitApproval
+import com.example.ui.components.ExitPermissionsDialog
 import com.example.ui.screens.RecordingsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudioScreen
@@ -100,6 +114,8 @@ private val Destinations = listOf(
 
 class MainActivity : ComponentActivity() {
     private val autoStartTrigger = mutableStateOf(0)
+    internal var keyEventInterceptor: ((KeyEvent) -> Boolean)? = null
+    internal var motionEventInterceptor: ((MotionEvent) -> Boolean)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -123,11 +139,25 @@ class MainActivity : ComponentActivity() {
             autoStartTrigger.value++
         }
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (keyEventInterceptor?.invoke(event) == true) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (motionEventInterceptor?.invoke(event) == true) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
 }
 
 @Composable
 private fun DualScreenRoot(
-    activity: ComponentActivity,
+    activity: MainActivity,
     autoStartCaptureToken: Int = 0,
     viewModel: StudioViewModel = viewModel()
 ) {
@@ -142,6 +172,8 @@ private fun DualScreenRoot(
     val audioChannels by viewModel.audioChannels.collectAsStateWithLifecycle()
     val detectedMics by viewModel.detectedMics.collectAsStateWithLifecycle()
     val preferredMicDeviceId by viewModel.preferredMicDeviceId.collectAsStateWithLifecycle()
+    val connectedPeripherals by viewModel.connectedPeripherals.collectAsStateWithLifecycle()
+    val hotkeyBindings by viewModel.hotkeyBindings.collectAsStateWithLifecycle()
     val recordings by viewModel.recordings.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val captureState by viewModel.captureState.collectAsStateWithLifecycle()
@@ -149,6 +181,16 @@ private fun DualScreenRoot(
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingReplayMode by remember { mutableStateOf(false) }
     var showBootScreen by rememberSaveable { mutableStateOf(autoStartCaptureToken == 0) }
+    var showExitPermissionsDialog by remember { mutableStateOf(false) }
+    var activeExitApproval by remember { mutableStateOf<ExitApproval?>(null) }
+    var exitWasCaptureActive by remember { mutableStateOf(false) }
+    var exitWasWidgetVisible by remember { mutableStateOf(false) }
+    var notificationPermissionGranted by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
 
     // Keep screen on dynamically
     DisposableEffect(settings.keepScreenOn) {
@@ -164,6 +206,8 @@ private fun DualScreenRoot(
     fun refreshPermissions() {
         val mic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val cam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        notificationPermissionGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         viewModel.syncPermissions(micGranted = mic, cameraGranted = cam)
     }
 
@@ -187,7 +231,12 @@ private fun DualScreenRoot(
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* Best-effort on Android 13+ */ }
+    ) { granted ->
+        refreshPermissions()
+        if (!showBootScreen && !granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            viewModel.postBanner("Notifications disabled — background recording alerts muted")
+        }
+    }
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -211,6 +260,14 @@ private fun DualScreenRoot(
             viewModel.postBanner("Floating widget turned ON")
         } else {
             viewModel.postBanner("Overlay permission required for floating widget")
+        }
+    }
+
+    val bootOverlayPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (Settings.canDrawOverlays(context)) {
+            viewModel.postBanner("Overlay permission granted — Floating Pill ready")
         }
     }
 
@@ -252,6 +309,191 @@ private fun DualScreenRoot(
         }
     }
 
+    fun executeHotkeyAction(action: HotkeyAction) {
+        when (action) {
+            HotkeyAction.START_STOP_RECORDING -> {
+                if (captureState.status == CaptureStatus.IDLE) {
+                    requestScreenCapture(false)
+                } else {
+                    viewModel.stopRecording()
+                }
+            }
+            HotkeyAction.PAUSE_RESUME_RECORDING -> {
+                if (captureState.status == CaptureStatus.RECORDING || captureState.status == CaptureStatus.PAUSED) {
+                    viewModel.togglePauseResume()
+                }
+            }
+            HotkeyAction.SAVE_REPLAY -> {
+                when (captureState.status) {
+                    CaptureStatus.REPLAY_BUFFER -> viewModel.saveReplayClip()
+                    CaptureStatus.IDLE -> requestScreenCapture(true)
+                    else -> viewModel.postBanner("Stop active recording before starting Replay Buffer")
+                }
+            }
+            HotkeyAction.TOGGLE_MIC_MUTE -> {
+                if (!uiState.micPermissionGranted) {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    viewModel.toggleMicMuteLive()
+                }
+            }
+            HotkeyAction.TOGGLE_FLOATING_WIDGET -> toggleFloatingWidget()
+            HotkeyAction.TOGGLE_STUDIO_MODE -> {
+                viewModel.toggleStudioMode()
+                viewModel.postBanner(if (settings.studioModeEnabled) "Single View active" else "Dual View (Studio Mode) active")
+            }
+            HotkeyAction.TRANSITION_SCENE -> viewModel.triggerTransition()
+            HotkeyAction.NEXT_SCENE -> viewModel.cycleScene(1)
+            HotkeyAction.PREV_SCENE -> viewModel.cycleScene(-1)
+            HotkeyAction.SWITCH_SCENE_1 -> viewModel.switchSceneByIndex(0)
+            HotkeyAction.SWITCH_SCENE_2 -> viewModel.switchSceneByIndex(1)
+            HotkeyAction.SWITCH_SCENE_3 -> viewModel.switchSceneByIndex(2)
+            HotkeyAction.TAKE_SNAPSHOT -> {
+                val rootView = activity.window.decorView.rootView
+                if (rootView.width > 0 && rootView.height > 0) {
+                    runCatching {
+                        val bmp = android.graphics.Bitmap.createBitmap(
+                            rootView.width,
+                            rootView.height,
+                            android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        val canvas = android.graphics.Canvas(bmp)
+                        rootView.draw(canvas)
+                        bmp
+                    }.getOrNull()?.let { viewModel.saveSnapshotBitmap(it) }
+                }
+            }
+        }
+    }
+
+    val latestKeyHandler by rememberUpdatedState<(KeyEvent) -> Boolean> { event ->
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) {
+            false
+        } else if (HotkeyCaptureBridge.capturingAction.value != null) {
+            when {
+                event.keyCode == KeyEvent.KEYCODE_ESCAPE -> {
+                    HotkeyCaptureBridge.cancelCapture()
+                    true
+                }
+                HotkeyBinding.isModifierKeyCode(event.keyCode) -> false
+                event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+                    (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD) -> {
+                    val btn = if (event.keyCode == KeyEvent.KEYCODE_BACK) MotionEvent.BUTTON_BACK else MotionEvent.BUTTON_FORWARD
+                    HotkeyCaptureBridge.deliverCapturedBinding(
+                        HotkeyBinding(
+                            triggerType = InputTriggerType.MOUSE_BUTTON,
+                            code = btn,
+                            ctrl = event.isCtrlPressed,
+                            alt = event.isAltPressed,
+                            shift = event.isShiftPressed,
+                            meta = event.isMetaPressed
+                        )
+                    )
+                    true
+                }
+                else -> {
+                    HotkeyCaptureBridge.deliverCapturedBinding(
+                        HotkeyBinding(
+                            triggerType = InputTriggerType.KEYBOARD,
+                            code = event.keyCode,
+                            ctrl = event.isCtrlPressed,
+                            alt = event.isAltPressed,
+                            shift = event.isShiftPressed,
+                            meta = event.isMetaPressed
+                        )
+                    )
+                    true
+                }
+            }
+        } else if (!settings.hotkeysEnabled || showBootScreen) {
+            false
+        } else if (event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD)
+        ) {
+            val mappedBtn = if (event.keyCode == KeyEvent.KEYCODE_BACK) MotionEvent.BUTTON_BACK else MotionEvent.BUTTON_FORWARD
+            val matched = hotkeyBindings.entries.firstOrNull { (_, binding) ->
+                binding?.matchesMouseButton(mappedBtn, event.metaState) == true
+            }
+            if (matched != null) {
+                executeHotkeyAction(matched.key)
+                true
+            } else {
+                false
+            }
+        } else {
+            val isFunctionKey = event.keyCode in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12
+            val hasModifier = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+            if (HotkeyCaptureBridge.isTextInputFocused && !isFunctionKey && !hasModifier) {
+                false
+            } else {
+                val matched = hotkeyBindings.entries.firstOrNull { (_, binding) ->
+                    binding?.matchesKeyEvent(event) == true
+                }
+                if (matched != null) {
+                    executeHotkeyAction(matched.key)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    val latestMotionHandler by rememberUpdatedState<(MotionEvent) -> Boolean> { event ->
+        val isPointer = event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_STYLUS)
+        if (!isPointer || event.actionMasked != MotionEvent.ACTION_BUTTON_PRESS) {
+            false
+        } else {
+            val btn = event.actionButton
+            val meta = event.metaState
+            val ctrl = (meta and KeyEvent.META_CTRL_ON) != 0
+            val alt = (meta and KeyEvent.META_ALT_ON) != 0
+            val shift = (meta and KeyEvent.META_SHIFT_ON) != 0
+            val superKey = (meta and KeyEvent.META_META_ON) != 0
+
+            if (HotkeyCaptureBridge.capturingAction.value != null) {
+                if (btn == MotionEvent.BUTTON_PRIMARY && !ctrl && !alt && !shift && !superKey) {
+                    false
+                } else {
+                    HotkeyCaptureBridge.deliverCapturedBinding(
+                        HotkeyBinding(
+                            triggerType = InputTriggerType.MOUSE_BUTTON,
+                            code = btn,
+                            ctrl = ctrl,
+                            alt = alt,
+                            shift = shift,
+                            meta = superKey
+                        )
+                    )
+                    true
+                }
+            } else if (!settings.hotkeysEnabled || showBootScreen) {
+                false
+            } else if (btn == MotionEvent.BUTTON_PRIMARY && !ctrl && !alt && !shift && !superKey) {
+                false
+            } else {
+                val matched = hotkeyBindings.entries.firstOrNull { (_, binding) ->
+                    binding?.matchesMouseButton(btn, meta) == true
+                }
+                if (matched != null) {
+                    executeHotkeyAction(matched.key)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    DisposableEffect(activity) {
+        activity.keyEventInterceptor = { ev -> latestKeyHandler(ev) }
+        activity.motionEventInterceptor = { ev -> latestMotionHandler(ev) }
+        onDispose {
+            activity.keyEventInterceptor = null
+            activity.motionEventInterceptor = null
+        }
+    }
+
     // Show user-facing feedback messages
     LaunchedEffect(uiState.statusBanner) {
         uiState.statusBanner?.let {
@@ -268,6 +510,13 @@ private fun DualScreenRoot(
             snackbarHostState.showSnackbar(it)
             viewModel.consumeCaptureMessages()
         }
+    }
+
+    // Intercept back press on the Studio home screen with Exit Permissions before Exit Boot
+    BackHandler(
+        enabled = !showBootScreen && !showExitPermissionsDialog && activeExitApproval == null && currentRoute == Routes.STUDIO
+    ) {
+        showExitPermissionsDialog = true
     }
 
     DualScreenTheme(midnightMode = settings.midnightMode) {
@@ -369,12 +618,22 @@ private fun DualScreenRoot(
                                 audioChannels = audioChannels,
                                 detectedMics = detectedMics,
                                 preferredMicDeviceId = preferredMicDeviceId,
+                                connectedPeripherals = connectedPeripherals,
+                                hotkeyBindings = hotkeyBindings,
                                 settings = settings,
                                 captureState = captureState,
                                 onRequestScreenCapture = { isReplay -> requestScreenCapture(isReplay) },
                                 onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                                 onRequestCameraPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
-                                onToggleFloatingWidget = { toggleFloatingWidget() }
+                                onToggleFloatingWidget = { toggleFloatingWidget() },
+                                onOpenSettings = {
+                                    navController.navigate(Routes.SETTINGS) {
+                                        popUpTo(Routes.STUDIO) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
+                                },
+                                onRequestExit = { showExitPermissionsDialog = true }
                             )
                         }
                         composable(Routes.RECORDINGS) {
@@ -396,9 +655,13 @@ private fun DualScreenRoot(
                                 settings = settings,
                                 uiState = uiState,
                                 isFloatingWidgetVisible = captureState.isFloatingWidgetVisible,
+                                connectedPeripherals = connectedPeripherals,
+                                hotkeyBindings = hotkeyBindings,
                                 onToggleFloatingWidget = { toggleFloatingWidget() },
                                 onUpdateSettings = { viewModel.updateSettings(it) },
                                 onSetWidgetVisibilityMode = { viewModel.setWidgetVisibilityMode(it) },
+                                onBindHotkey = { action, binding -> viewModel.setHotkeyBinding(action, binding) },
+                                onResetHotkeys = { viewModel.resetHotkeysToDefaults() },
                                 onOptimizeDevice = { viewModel.optimizeForCurrentDevice() },
                                 onApplyRedmiNote12 = { viewModel.applyRedmiNote12Profile() },
                                 onTestRtmp = { viewModel.testRtmpEndpoint() }
@@ -416,8 +679,70 @@ private fun DualScreenRoot(
                 DynamicBootScreen(
                     detectedMicCount = detectedMics.size,
                     micPermissionGranted = uiState.micPermissionGranted,
+                    cameraPermissionGranted = uiState.cameraPermissionGranted,
+                    notificationPermissionGranted = notificationPermissionGranted,
+                    connectedPeripheralsCount = connectedPeripherals.size,
+                    onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onRequestCameraPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                    onRequestNotificationPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                    onRequestOverlayPermission = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        bootOverlayPermissionLauncher.launch(intent)
+                    },
                     onBootFinished = { showBootScreen = false }
                 )
+            }
+
+            if (showExitPermissionsDialog && activeExitApproval == null) {
+                ExitPermissionsDialog(
+                    captureState = captureState,
+                    onDismiss = { showExitPermissionsDialog = false },
+                    onMinimizeOnly = {
+                        showExitPermissionsDialog = false
+                        activity.moveTaskToBack(true)
+                    },
+                    onApproveExit = { approval ->
+                        showExitPermissionsDialog = false
+                        exitWasCaptureActive = captureState.status != CaptureStatus.IDLE
+                        exitWasWidgetVisible = captureState.isFloatingWidgetVisible
+                        activeExitApproval = approval
+                    }
+                )
+            }
+
+            AnimatedVisibility(
+                visible = activeExitApproval != null,
+                enter = fadeIn(tween(240))
+            ) {
+                activeExitApproval?.let { approval ->
+                    DynamicExitBootScreen(
+                        approval = approval,
+                        wasCaptureActive = exitWasCaptureActive,
+                        wasWidgetVisible = exitWasWidgetVisible,
+                        onExecuteTeardown = { chosen ->
+                            viewModel.prepareForAppExit(
+                                stopCapture = chosen.stopActiveCapture,
+                                closeFloatingWidget = chosen.closeFloatingWidget
+                            )
+                        },
+                        onExitBootFinished = {
+                            val keepBackground = (exitWasCaptureActive && !approval.stopActiveCapture) ||
+                                (exitWasWidgetVisible && !approval.closeFloatingWidget)
+                            if (keepBackground) {
+                                activity.finish()
+                            } else {
+                                activity.finishAndRemoveTask()
+                            }
+                        }
+                    )
+                }
             }
         }
     }

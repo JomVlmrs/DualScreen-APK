@@ -56,27 +56,27 @@ data class WidgetModeInfo(
 val FloatingWidgetModes: List<WidgetModeInfo> = listOf(
     WidgetModeInfo(
         mode = WidgetRecordingVisibility.AUTO_HIDE,
-        title = "Auto-Hide (Recommended)",
-        shortSummary = "Always clean video • Hides on REC",
-        description = "Hides the floating bubble before frame 1 so your recorded video never shows it, then restores it automatically when you stop. Pause, Stop, and Mic Mute stay in your pull-down notification shade.",
+        title = "Auto-Hide (Clean Full-Screen)",
+        shortSummary = "Zero overlay in video • Hides on REC",
+        description = "Hides the floating bubble before frame 1 so your gameplay video is 100% clean. Mute or unmute your mic for cutscenes anytime from your pull-down notification or connected hotkey.",
         icon = Icons.Rounded.VisibilityOff,
         accent = TallyEmerald
     ),
     WidgetModeInfo(
-        mode = WidgetRecordingVisibility.VISIBLE,
-        title = "Keep Visible",
-        shortSummary = "Shown on screen while recording",
-        description = "Stays visible while recording with one-tap REC/STOP, Pause, and Mic Mute. On Android 14+, choose \"A single app\" in the capture prompt to keep the bubble visible to you and out of the video.",
-        icon = Icons.Rounded.Visibility,
-        accent = TallyCyan
-    ),
-    WidgetModeInfo(
         mode = WidgetRecordingVisibility.GHOST,
-        title = "Ghost Mode",
-        shortSummary = "Fades to a subtle pill",
-        description = "Dims the bubble into a faint, see-through pill during full-screen recording so quick controls stay nearby without distracting from your screen or gameplay.",
+        title = "Cutscene Mic Pill (Ghost)",
+        shortSummary = "1-tap cutscene mic mute over game",
+        description = "Keeps a subtle see-through mic button floating over your game so you can mute during cutscenes and unmute to commentate—while internal game audio keeps recording. Pick \"A single app\" on Android 14+ to keep it out of the final video.",
         icon = Icons.Rounded.BlurOn,
         accent = TallyAmber
+    ),
+    WidgetModeInfo(
+        mode = WidgetRecordingVisibility.VISIBLE,
+        title = "Full Floating Controls",
+        shortSummary = "Visible controls + 1-tap Mic Mute",
+        description = "Keeps crisp REC/STOP, Pause, and Mic Mute controls on screen. On Android 14+, choose \"A single app\" (your game) in the capture prompt so the floating controls stay visible to you and invisible in the recording.",
+        icon = Icons.Rounded.Visibility,
+        accent = TallyCyan
     )
 )
 

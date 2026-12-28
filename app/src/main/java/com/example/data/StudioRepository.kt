@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
+import com.example.plugins.ImportedObsCollection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -25,8 +26,60 @@ class StudioRepository(
     fun sourcesForScene(sceneId: Long): Flow<List<SourceEntity>> =
         sourceDao.observeSourcesForScene(sceneId)
 
+    suspend fun ensureDefaultMobileSceneIfNeeded(alreadySeeded: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!alreadySeeded && sceneDao.countScenes() == 0) {
+            val sceneId = sceneDao.insertScene(
+                SceneEntity(
+                    name = "Mobile Screen",
+                    subtitle = "Direct Screen Capture",
+                    sortOrder = 0,
+                    accentHex = "#22D3EE",
+                    isBuiltIn = true
+                )
+            )
+            sourceDao.insertSources(
+                listOf(
+                    SourceEntity(
+                        sceneId = sceneId,
+                        name = "Display Capture",
+                        type = SourceType.DISPLAY.name,
+                        zOrder = 0,
+                        xFraction = 0f,
+                        yFraction = 0f,
+                        widthFraction = 1f,
+                        heightFraction = 1f
+                    )
+                )
+            )
+            return@withContext true
+        }
+        false
+    }
+
+    suspend fun importObsCollection(collection: ImportedObsCollection): Long? = withContext(Dispatchers.IO) {
+        val baseOrder = sceneDao.countScenes()
+        var firstCreatedId: Long? = null
+        collection.scenes.forEachIndexed { idx, imported ->
+            val newSceneId = sceneDao.insertScene(
+                imported.scene.copy(
+                    id = 0L,
+                    sortOrder = baseOrder + idx,
+                    isBuiltIn = false
+                )
+            )
+            if (firstCreatedId == null) firstCreatedId = newSceneId
+            if (imported.sources.isNotEmpty()) {
+                sourceDao.insertSources(
+                    imported.sources.mapIndexed { z, src ->
+                        src.copy(id = 0L, sceneId = newSceneId, zOrder = z)
+                    }
+                )
+            }
+        }
+        firstCreatedId
+    }
+
     suspend fun ensureSeeded() = withContext(Dispatchers.IO) {
-        // Scenes start empty just like real OBS Studio — users add scenes and sources themselves.
         if (audioDao.countChannels() == 0) {
             audioDao.insertChannels(
                 listOf(

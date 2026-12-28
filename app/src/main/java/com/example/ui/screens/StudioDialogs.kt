@@ -42,6 +42,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.AudioChannelEntity
 import com.example.data.SourceEntity
 import com.example.data.SourceType
+import com.example.input.HotkeyCaptureBridge
 import com.example.ui.components.parseHexColor
 import com.example.ui.theme.MonoMetricStyle
 import com.example.ui.theme.StudioBorder
@@ -76,6 +79,10 @@ fun CreateSceneDialog(
     var name by remember(defaultSceneName) { mutableStateOf(defaultSceneName) }
     var subtitle by remember { mutableStateOf("Empty Scene") }
     var accentHex by remember { mutableStateOf("#22D3EE") }
+
+    DisposableEffect(Unit) {
+        onDispose { HotkeyCaptureBridge.isTextInputFocused = false }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -95,6 +102,7 @@ fun CreateSceneDialog(
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
                         .testTag("scene_name_input")
                 )
                 OutlinedTextField(
@@ -102,7 +110,9 @@ fun CreateSceneDialog(
                     onValueChange = { subtitle = it },
                     label = { Text("Notes (optional)") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
                 )
                 Text("Accent Color", style = MaterialTheme.typography.labelMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -128,6 +138,50 @@ fun CreateSceneDialog(
             Button(
                 onClick = { onCreate(name.trim().ifBlank { defaultSceneName }, subtitle, accentHex) },
                 modifier = Modifier.testTag("confirm_create_scene_button")
+            ) {
+                Text("OK")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun RenameSceneDialog(
+    initialName: String,
+    onDismiss: () -> Unit,
+    onRename: (String) -> Unit
+) {
+    var name by remember(initialName) { mutableStateOf(initialName) }
+
+    DisposableEffect(Unit) {
+        onDispose { HotkeyCaptureBridge.isTextInputFocused = false }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename Scene") },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Scene Name") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
+                    .testTag("rename_scene_input")
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val trimmed = name.trim()
+                    if (trimmed.isNotEmpty()) onRename(trimmed)
+                    onDismiss()
+                }
             ) {
                 Text("OK")
             }
@@ -255,6 +309,10 @@ fun SourcePropertiesDialog(
 
     val sourceType = runCatching { SourceType.valueOf(source.type) }.getOrDefault(SourceType.COLOR)
 
+    DisposableEffect(Unit) {
+        onDispose { HotkeyCaptureBridge.isTextInputFocused = false }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Source Properties & Filters") },
@@ -270,7 +328,9 @@ fun SourcePropertiesDialog(
                     onValueChange = { name = it },
                     label = { Text("Layer Name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
                 )
 
                 if (sourceType == SourceType.TEXT) {
@@ -278,7 +338,9 @@ fun SourcePropertiesDialog(
                         value = textContent,
                         onValueChange = { textContent = it },
                         label = { Text("Banner Text") },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { HotkeyCaptureBridge.isTextInputFocused = it.isFocused }
                     )
                 }
 
