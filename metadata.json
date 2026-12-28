@@ -1,6 +1,6 @@
 {
   "name": "DualScreen",
-  "description": "OBS-inspired dual-pane mobile screen recorder and broadcast studio with scenes, layered sources, audio mixer, transitions, and local MediaProjection recording.",
+  "description": "OBS-inspired Android mobile broadcast studio & screen recorder with Studio Mode, layered OpenGL sources, live cutscene mic mute, Audio DSP, .zip plugin manager, and obs-websocket v5 sync.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
